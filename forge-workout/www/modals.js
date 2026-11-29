@@ -45,14 +45,66 @@ A.openRecovery=()=>{
     return;
   }
   let parsed=null,problem=null;
-  try{parsed=JSON.parse(info.text);E.validate(parsed);}catch(e){problem=e.message;}
+  try{parsed=JSON.parse(info.text);E.migrate(parsed);E.validate(parsed);}catch(e){problem=e.message;}
   const when=info.modified?A.fullDate(info.modified)+' at '+new Date(info.modified).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'time unknown';
   if(problem){
     A.dialog('recovery','That recovery copy is not usable.',`<p class="intro">Saved ${h(when)}. It failed validation, so it cannot be restored:</p><div class="notice">${h(problem)}</div><p class="form-hint">Your current workspace has not been touched. Use Export JSON to keep a healthy copy.</p>`,`<button class="btn primary" data-action="close-modal">Keep my current data ${I('check','sm')}</button>`);
     return;
   }
   const manual=Object.values(parsed.targets||{}).filter(t=>t&&t.manual===true).length;
-  A.dialog('recovery','Restore the previous workspace?',`<div class="notice info" style="margin-bottom:16px">${I('clock','sm')} Saved ${h(when)} · ${h(parsed.updatedAt?A.date(parsed.updatedAt):'unknown date')}</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>${parsed.exercises.length}</strong></div><div class="summary-line"><span>Saved sessions</span><strong>${parsed.sessions.length}</strong></div><div class="summary-line"><span>Body weight entries</span><strong>${parsed.bodyweights.length}</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>${manual}</strong></div><div class="summary-line"><span>Active workout</span><strong>${parsed.session?'Yes · will resume':'No'}</strong></div></div><div class="notice">Restoring is all-or-nothing and stays on this device. The workspace you are using now becomes the new recovery copy, so you can come back to it.</div>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace ${I('undo','sm')}</button>`,{text:info.text},true);
+  const note=A.Store.locked
+    ? 'Restoring is atomic and stays on this device. Your unreadable current workspace will be archived safely in local quarantine instead of overwriting the recovery slot.'
+    : 'Restoring is all-or-nothing and stays on this device. The workspace you are using now becomes the new recovery copy, so you can come back to it.';
+  A.dialog('recovery','Restore the previous workspace?',`<div class="notice info" style="margin-bottom:16px">${I('clock','sm')} Saved ${h(when)} · ${h(parsed.updatedAt?A.date(parsed.updatedAt):'unknown date')}</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>${parsed.exercises.length}</strong></div><div class="summary-line"><span>Saved sessions</span><strong>${parsed.sessions.length}</strong></div><div class="summary-line"><span>Body weight entries</span><strong>${parsed.bodyweights.length}</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>${manual}</strong></div><div class="summary-line"><span>Active workout</span><strong>${parsed.session?'Yes · will resume':'No'}</strong></div></div><div class="notice">${h(note)}</div>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace ${I('undo','sm')}</button>`,{text:info.text},true);
+};
+A.openStorageRecovery=()=>{
+  const diag=A.Store.diagnosis||{category:'unknown',error:A.Store.error||'Unreadable workspace',issues:[],canSalvage:false};
+  const categoryLabel={
+    'corrupt-json':'Corrupt JSON syntax',
+    'storage-read-error':'Native SQLite read error',
+    'invalid-document':'Malformed workspace document',
+    'unsupported-version':diag.newerVersion?'Newer workspace schema version':'Unsupported schema version',
+    'invalid-records':'Individual record validation issue'
+  }[diag.category]||'Workspace validation issue';
+  const prev=A.Store.previous();
+  let prevValid=false,prevManual=0,prevSessions=0;
+  if(prev.available){
+    try{
+      const p=JSON.parse(prev.text);E.migrate(p);E.validate(p);
+      prevValid=true;
+      prevManual=Object.values(p.targets||{}).filter(t=>t&&t.manual===true).length;
+      prevSessions=Array.isArray(p.sessions)?p.sessions.length:0;
+    }catch(e){prevValid=false;}
+  }
+  const hasRaw=typeof A.Store.rawUnreadable==='string'&&A.Store.rawUnreadable.length>0;
+  const salvageBlock=diag.canSalvage&&diag.salvageSummary
+    ? `<div class="notice info" style="margin-top:12px"><div><strong>Recoverable records found:</strong> ${diag.salvageSummary.manualTargets} manual target override${diag.salvageSummary.manualTargets===1?'':'s'}, ${diag.salvageSummary.exercises} exercises, and ${diag.salvageSummary.sessions} session${diag.salvageSummary.sessions===1?'':'s'} are intact (${diag.salvageSummary.quarantinedRecordCount} damaged record${diag.salvageSummary.quarantinedRecordCount===1?'':'s'} isolated).</div></div>`
+    : '';
+  const prevBlock=prevValid
+    ? `<div class="notice info" style="margin-top:12px"><div><strong>Previous workspace available:</strong> ${prevManual} manual target override${prevManual===1?'':'s'} · ${prevSessions} saved session${prevSessions===1?'':'s'}.</div></div>`
+    : '';
+  const newerHint=diag.newerVersion
+    ? `<p class="form-hint" style="margin-top:10px">This workspace was saved by a newer version of Forge. Installing the updated APK will open it directly without losing any data.</p>`
+    : '';
+  const buttons=[
+    hasRaw?`<button class="btn ghost sm" data-action="export-raw-unreadable">${I('download','sm')}Export raw JSON</button>`:'',
+    prevValid?`<button class="btn secondary sm" data-action="recover-previous">${I('undo','sm')}Previous workspace</button>`:'',
+    diag.canSalvage?`<button class="btn secondary sm" data-action="salvage-preview">Recover valid data</button>`:'',
+    `<button class="btn primary sm" data-action="import">${I('upload','sm')}Restore a backup</button>`,
+    `<button class="btn danger sm" data-action="reset-locked-prompt">Start fresh…</button>`
+  ].filter(Boolean).join('');
+  A.dialog('storage-error','Saved workspace needs attention.',`<p class="intro">Forge detected a problem loading your saved workspace (<b>${h(categoryLabel)}</b>) and locked automatic saves so your stored data is <b>never overwritten</b> by a blank routine.</p><div class="notice">${h(A.Store.error||diag.error||'Unknown error')}</div>${prevBlock}${salvageBlock}${newerHint}<p class="form-hint" style="margin-top:12px">Export the raw workspace first if you want an untouched copy, restore your previous workspace or a JSON backup, or explicitly start fresh after archiving the unreadable data.</p>`,`<div class="flex gap-sm wrap" style="width:100%;justify-content:flex-end">${buttons}</div>`,{},true);
+};
+A.openSalvagePreview=()=>{
+  if(!A.Store.rawUnreadable){A.toast('No raw workspace available to inspect.');return;}
+  let plan;
+  try{plan=E.salvageWorkspace(A.Store.rawUnreadable);}
+  catch(e){A.toast('Could not safely recover records: '+e.message,7000);return;}
+  const issueList=plan.issues.slice(0,8).map(x=>`<div class="summary-line"><span>${h(x.section)} · ${h(x.id)}</span><strong>${h(x.reason)}</strong></div>`).join('');
+  A.dialog('salvage-preview','Recover intact training data?',`<p class="intro">Forge verified all intact records in an isolated copy. Nothing is changed until you confirm, and your original raw workspace will first be archived in local quarantine.</p><div class="summary-values"><div class="summary-line"><span>Intact exercises</span><strong>${plan.summary.exercises}</strong></div><div class="summary-line"><span>Intact manual targets</span><strong>${plan.summary.manualTargets}</strong></div><div class="summary-line"><span>Intact sessions</span><strong>${plan.summary.sessions}</strong></div><div class="summary-line"><span>Damaged records isolated</span><strong>${plan.summary.quarantinedRecordCount}</strong></div></div>${issueList?`<h3 style="margin:14px 0 8px">Isolated damaged records</h3><div class="summary-values">${issueList}</div>`:''}`,`<button class="btn ghost" data-action="open-storage-recovery">Back</button><button class="btn primary" data-action="salvage-confirm">Archive raw & recover ${I('check','sm')}</button>`,{},true);
+};
+A.openResetLockedPrompt=()=>{
+  A.dialog('reset-locked','Archive unreadable data and start fresh?',`<p class="intro">This will archive your unreadable workspace in local quarantine first and initialize a new default workspace. Your previous workspace recovery slot is left untouched if available.</p><div class="notice">Only continue if you do not want to restore from Previous workspace or a JSON backup right now.</div>`,`<button class="btn ghost" data-action="open-storage-recovery">Back</button><button class="btn danger" data-action="reset-locked-confirm">Archive & start fresh</button>`);
 };
 A.openExercise=(id=null)=>{
   const s=A.s(),e=id?E.clone(E.ex(s,id)):{id:'custom-'+E.uid(),name:'',block:'chest',group:'SOLO',type:'weighted',min:6,max:10,equipment:'dumbbell',suggested:4,increment:1,muscle:'Chest',sets:3,rest:null,priority:2,compound:false,warmup:false,primary:true,active:true,order:Math.max(...s.exercises.map(x=>x.order))+1,note:'',equipmentTag:'',substitutes:[]};

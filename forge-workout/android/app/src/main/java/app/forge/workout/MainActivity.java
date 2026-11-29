@@ -5,10 +5,6 @@ import android.app.Activity;
 import android.app.AlarmManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
-import android.database.sqlite.SQLiteDatabase;
-import android.database.sqlite.SQLiteOpenHelper;
-import android.content.ContentValues;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -35,7 +31,8 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static WeakReference<MainActivity> current = new WeakReference<>(null);
     private WebView web;
-    private WorkspaceDatabase db;
+    private ForgeDatabase db;
+    private volatile boolean stateWriteLocked = false;
     private String pendingExport;
     private final ExecutorService files = Executors.newSingleThreadExecutor();
     private static final int EXPORT=40, IMPORT=41, NOTIFICATIONS=42;
@@ -43,7 +40,7 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         current = new WeakReference<>(this);
-        db = new WorkspaceDatabase();
+        db = ForgeDatabase.get(this);
         TimerSignals.channels(this);
         getWindow().setStatusBarColor(0xff101114);
         getWindow().setNavigationBarColor(0xff15161b);
@@ -101,7 +98,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if(current.get()==this)current.clear();
         if(web!=null){web.removeJavascriptInterface("Native");web.destroy();web=null;}
-        files.shutdown();if(db!=null)db.close();super.onDestroy();
+        files.shutdown();super.onDestroy();
     }
     @Override public void onBackPressed() {
         if(web==null){moveTaskToBack(true);return;}
@@ -109,51 +106,6 @@ public class MainActivity extends Activity {
     }
     private void message(String text) {callback("onNativeMessage",text);}
 
-    final class WorkspaceDatabase extends SQLiteOpenHelper {
-        WorkspaceDatabase(){super(MainActivity.this,"forge.sqlite",null,1);setWriteAheadLoggingEnabled(true);}
-        @Override public void onCreate(SQLiteDatabase db){
-            db.execSQL("CREATE TABLE workspace (id INTEGER PRIMARY KEY, state TEXT NOT NULL, modified INTEGER NOT NULL)");
-        }
-        @Override public void onUpgrade(SQLiteDatabase db,int oldV,int newV){
-            // The SQLite table shape has not changed; only the workspace JSON schema has
-            // (v2 adds recommendation decisions, migrated in the WebView). Keep the stored
-            // workspace on upgrade instead of failing.
-            if(oldV<1)onCreate(db);
-        }
-        synchronized String load(){
-            try(Cursor c=getReadableDatabase().rawQuery("SELECT state FROM workspace WHERE id=1",null)){return c.moveToFirst()?c.getString(0):"";}
-        }
-        synchronized void save(String json){
-            SQLiteDatabase sql=getWritableDatabase();sql.beginTransaction();
-            try{
-                // One last known state stays available to local recovery, never uploaded.
-                sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
-                ContentValues v=new ContentValues();v.put("id",1);v.put("state",json);v.put("modified",System.currentTimeMillis());
-                sql.insertWithOnConflict("workspace",null,v,SQLiteDatabase.CONFLICT_REPLACE);sql.setTransactionSuccessful();
-            }finally{sql.endTransaction();}
-        }
-        /** Row 2: the workspace as it was before the most recent save. */
-        synchronized String[] previous(){
-            try(Cursor c=getReadableDatabase().rawQuery("SELECT state,modified FROM workspace WHERE id=2",null)){
-                if(!c.moveToFirst())return null;
-                return new String[]{c.getString(0),Long.toString(c.getLong(1))};
-            }
-        }
-        /**
-         * Restores row 2 into row 1 in one transaction. The workspace being replaced is first
-         * copied into row 2, so the user can always come back to it.
-         */
-        synchronized boolean restorePrevious(String json){
-            SQLiteDatabase sql=getWritableDatabase();sql.beginTransaction();
-            try{
-                sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
-                ContentValues v=new ContentValues();v.put("id",1);v.put("state",json);v.put("modified",System.currentTimeMillis());
-                sql.insertWithOnConflict("workspace",null,v,SQLiteDatabase.CONFLICT_REPLACE);
-                sql.setTransactionSuccessful();return true;
-            }catch(Exception e){Log.e("Forge","Restore previous workspace",e);return false;}
-            finally{sql.endTransaction();}
-        }
-    }
     /** Workspace schema versions this build can persist: 1 (legacy) and 2 (recommendation decisions). */
     private static final int MIN_STATE_VERSION=1, MAX_STATE_VERSION=2;
     private static boolean supportedState(JSONObject state){
@@ -161,11 +113,37 @@ public class MainActivity extends Activity {
         return version>=MIN_STATE_VERSION&&version<=MAX_STATE_VERSION;
     }
     public final class Bridge {
-        @JavascriptInterface public String loadState(){try{return db.load();}catch(Exception e){return "{\"storageError\":true}";}}
+        @JavascriptInterface public String loadState(){
+            try{return db.loadCurrent();}
+            catch(Exception e){
+                stateWriteLocked=true;
+                Log.e("Forge","SQLite load",e);
+                try{return new JSONObject().put("storageError",true).put("nativeError",String.valueOf(e.getMessage())).toString();}
+                catch(Exception ignored){return "{\"storageError\":true}";}
+            }
+        }
+        @JavascriptInterface public void setWriteLock(boolean locked){stateWriteLocked=locked;}
         @JavascriptInterface public String saveState(String json){
+            if(stateWriteLocked)return "Storage is write-locked until workspace recovery completes";
             // Legacy version 1 workspaces are still stored as-is; the WebView migrates them.
-            try {JSONObject check=new JSONObject(json);if(!supportedState(check))return "Unsupported state";db.save(json);return "ok";}
+            try {JSONObject check=new JSONObject(json);if(!supportedState(check))return "Unsupported state";db.saveWorkspace(json,true);return "ok";}
             catch(Exception e){Log.e("Forge","SQLite save",e);return "SQLite error: "+e.getMessage();}
+        }
+        @JavascriptInterface public String quarantineCurrent(String reason){
+            return db.quarantineCurrent(reason)?"ok":"Quarantine failed";
+        }
+        @JavascriptInterface public String quarantineState(){
+            return db.latestQuarantineInfo().toString();
+        }
+        /** Atomically quarantines an unreadable row 1 (leaving row 2 untouched) and persists validated recovery state. */
+        @JavascriptInterface public String replaceLockedState(String json,String reason){
+            try{
+                JSONObject check=new JSONObject(json);
+                if(!supportedState(check))return "Unsupported state";
+                if(!db.restorePrevious(json,true,reason))return "Could not persist recovered workspace.";
+                stateWriteLocked=false;
+                return "ok";
+            }catch(Exception e){Log.e("Forge","Replace locked workspace",e);return "Recovery save failed: "+e.getMessage();}
         }
         private boolean screenAwake;
         /** The WebView reports the desired state on every save; only changes touch the window. */
@@ -197,7 +175,7 @@ public class MainActivity extends Activity {
         /** Inspect the previous workspace (SQLite row 2) without changing anything. */
         @JavascriptInterface public String previousState(){
             try{
-                String[] row=db.previous();JSONObject j=new JSONObject();
+                String[] row=db.loadPrevious();JSONObject j=new JSONObject();
                 if(row==null){j.put("available",false);return j.toString();}
                 j.put("available",true);j.put("modified",Long.parseLong(row[1]));j.put("state",row[0]);return j.toString();
             }catch(Exception e){Log.e("Forge","Previous workspace",e);try{return new JSONObject().put("available",false).put("error",String.valueOf(e.getMessage())).toString();}catch(Exception ignored){return "{\"available\":false}";}}
@@ -207,7 +185,8 @@ public class MainActivity extends Activity {
             try{
                 JSONObject check=new JSONObject(json);
                 if(!supportedState(check))return "Unsupported state";
-                if(!db.restorePrevious(json))return "The previous workspace could not be restored.";
+                if(!db.restorePrevious(json,stateWriteLocked,"before-restore-previous"))return "The previous workspace could not be restored.";
+                stateWriteLocked=false;
                 return "ok";
             }catch(Exception e){Log.e("Forge","Restore previous",e);return "Restore failed: "+e.getMessage();}
         }

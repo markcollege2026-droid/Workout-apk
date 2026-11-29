@@ -546,52 +546,168 @@ function streak(s){
   let count=0;while(days.has(localDate(d))){count++;d.setDate(d.getDate()-1);}return count;
 }
 /* Schema: version 2 adds persistent recommendation decisions (decision, sourceSessionId,
-   signature, timestamps). Version 1 backups are migrated in place, never rejected:
+   signature, timestamps). Version 1 backups are migrated via explicit versioned steps:
    an old accepted:true becomes accepted; accepted:false becomes pending (unreviewed),
-   never rejected. Decisions and source session IDs survive the round trip. */
-function migrate(s,now=Date.now()){
-  if(!s||typeof s!=='object')return s;
-  const stored=s.suggestions;
-  if(stored&&!Array.isArray(stored))for(const [id,q] of Object.entries(stored)){
-    if(!q||typeof q!=='object')continue;
-    const normalized=normalizeSuggestion(q);
-    if(q.decision&&DECISIONS.includes(q.decision))normalized.decision=q.decision;
-    else normalized.decision=q.accepted===true?'accepted':'pending';
-    if(typeof normalized.sourceSessionId!=='string'){
-      // Version 1 records carry the generating session in sessionId.
-      normalized.sourceSessionId=typeof q.sessionId==='string'?q.sessionId:null;
+   never rejected. Decisions, manual targets, and unknown fields survive the round trip.
+   Migration works on an isolated clone and validates before committing in place, so a
+   failed migration never partially mutates the caller's workspace. */
+const SCHEMA_MIN_VERSION=1,SCHEMA_CURRENT_VERSION=2;
+const DEFAULT_SETTINGS=()=>({
+  rest:90,transition:10,warmupRest:45,keepAwake:true,sound:true,vibrate:true,
+  warmups:true,triples:false,effort:true,safeJump:5,stallSessions:3,
+  barWeight:20,plates:[{weight:1.25,pairs:2},{weight:2.5,pairs:2},{weight:5,pairs:2},{weight:10,pairs:2},{weight:15,pairs:2},{weight:20,pairs:2}],
+  dumbbells:[2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40],
+  cables:Array.from({length:40},(_,i)=>5+i*2.5),
+  machines:Array.from({length:30},(_,i)=>5+i*5),
+  addedLoads:[0,1.25,2.5,5,7.5,10,12.5,15,17.5,20,25,30,35,40,45,50],
+  reminders:{days:[],time:'18:00'},selectedBlocks:['chest','back'],budget:null
+});
+function fillOptionalDefaults(s){
+  if(!s||typeof s!=='object'||Array.isArray(s))return s;
+  if(s.pairOverrides===undefined)s.pairOverrides={};
+  if(s.suggestions===undefined)s.suggestions={};
+  if(s.sessions===undefined)s.sessions=[];
+  if(s.session===undefined)s.session=null;
+  if(s.bodyweights===undefined)s.bodyweights=[];
+  if(Array.isArray(s.exercises)){
+    for(const e of s.exercises){
+      if(!e||typeof e!=='object'||Array.isArray(e))continue;
+      if(e.note===undefined)e.note='';
+      if(e.rest===undefined)e.rest=null;
+      if(e.substitutes===undefined)e.substitutes=[];
+      if(e.compound===undefined)e.compound=false;
+      if(e.warmup===undefined)e.warmup=false;
+      if(e.primary===undefined)e.primary=true;
+      if(e.active===undefined)e.active=true;
+      if(e.priority===undefined)e.priority=e.compound?1:2;
+      if(e.suggested===undefined)e.suggested=e.equipment==='bodyweight'?0:10;
     }
-    if(!normalized.acceptedAt)normalized.acceptedAt=normalized.decision==='accepted'?normalized.decidedAt??null:null;
-    stored[id]=normalized;
+    if(s.targets&&typeof s.targets==='object'&&!Array.isArray(s.targets)){
+      for(const e of s.exercises){
+        if(!e||typeof e.id!=='string'||['__proto__','constructor','prototype'].includes(e.id))continue;
+        if(!Object.prototype.hasOwnProperty.call(s.targets,e.id)){
+          s.targets[e.id]={weight:e.equipment==='bodyweight'?0:null,reps:Number.isInteger(e.min)&&e.min>=1?e.min:8};
+        }else if(s.targets[e.id]&&typeof s.targets[e.id]==='object'&&!Array.isArray(s.targets[e.id])&&s.targets[e.id].weight===undefined){
+          s.targets[e.id].weight=e.equipment==='bodyweight'&&s.targets[e.id].manual!==true?0:null;
+        }
+      }
+    }
   }
-  s.version=2;return s;
+  if(s.settings&&typeof s.settings==='object'&&!Array.isArray(s.settings)){
+    const defs=DEFAULT_SETTINGS();
+    for(const [k,v] of Object.entries(defs)){
+      if(s.settings[k]===undefined)s.settings[k]=v;
+    }
+    if(s.settings.reminders&&typeof s.settings.reminders==='object'&&!Array.isArray(s.settings.reminders)){
+      if(s.settings.reminders.days===undefined)s.settings.reminders.days=[];
+      if(s.settings.reminders.time===undefined)s.settings.reminders.time='18:00';
+    }
+  }
+  if(Array.isArray(s.sessions)){
+    for(const sess of s.sessions){
+      if(!sess||typeof sess!=='object'||Array.isArray(sess))continue;
+      if(sess.queue===undefined)sess.queue=[];
+      if(sess.pendingLogId===undefined)sess.pendingLogId=null;
+      if(sess.timer===undefined)sess.timer=null;
+      if(sess.note===undefined)sess.note='';
+      if(sess.blocks===undefined)sess.blocks=[];
+      if(Array.isArray(sess.entries))for(const en of sess.entries){if(en&&typeof en==='object'&&en.skipped===undefined)en.skipped=false;}
+      if(Array.isArray(sess.records))for(const r of sess.records){
+        if(!r||typeof r!=='object')continue;
+        if(r.confirmed===undefined)r.confirmed=true;
+        if(r.warmup===undefined)r.warmup=false;
+        if(r.rir===undefined)r.rir=null;
+        if(r.note===undefined)r.note='';
+        if(r.failed===undefined)r.failed=false;
+      }
+    }
+  }
+  if(s.session&&typeof s.session==='object'&&!Array.isArray(s.session)){
+    const sess=s.session;
+    if(sess.pendingLogId===undefined)sess.pendingLogId=null;
+    if(sess.timer===undefined)sess.timer=null;
+    if(sess.note===undefined)sess.note='';
+    if(Array.isArray(sess.entries))for(const en of sess.entries){if(en&&typeof en==='object'&&en.skipped===undefined)en.skipped=false;}
+    if(Array.isArray(sess.records))for(const r of sess.records){
+      if(!r||typeof r!=='object')continue;
+      if(r.confirmed===undefined)r.confirmed=false;
+      if(r.warmup===undefined)r.warmup=false;
+      if(r.rir===undefined)r.rir=null;
+      if(r.note===undefined)r.note='';
+      if(r.failed===undefined)r.failed=false;
+    }
+  }
+  return s;
+}
+function migrateV1ToV2(s){
+  const stored=s.suggestions;
+  if(stored&&typeof stored==='object'&&!Array.isArray(stored)){
+    for(const [id,q] of Object.entries(stored)){
+      if(!q||typeof q!=='object'||Array.isArray(q))continue;
+      const normalized=normalizeSuggestion(q);
+      if(q.decision&&DECISIONS.includes(q.decision))normalized.decision=q.decision;
+      else normalized.decision=q.accepted===true?'accepted':'pending';
+      normalized.accepted=(normalized.decision==='accepted');
+      if(typeof normalized.sourceSessionId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(normalized.sourceSessionId)){
+        normalized.sourceSessionId=(typeof q.sessionId==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(q.sessionId))?q.sessionId:null;
+      }
+      if(!normalized.acceptedAt)normalized.acceptedAt=normalized.decision==='accepted'?normalized.decidedAt??null:null;
+      stored[id]=normalized;
+    }
+  }
+  s.version=2;
+  return s;
+}
+const MIGRATIONS={1:migrateV1ToV2};
+function migrate(s,now=Date.now()){
+  if(!s||typeof s!=='object'||Array.isArray(s))throw new Error('Invalid backup: workspace must be a JSON object');
+  if(!Number.isInteger(s.version)||s.version<SCHEMA_MIN_VERSION||s.version>SCHEMA_CURRENT_VERSION){
+    const err=new Error('Invalid backup: unsupported version');
+    err.code='UNSUPPORTED_VERSION';
+    throw err;
+  }
+  const working=clone(s);
+  fillOptionalDefaults(working);
+  while(working.version<SCHEMA_CURRENT_VERSION){
+    const step=MIGRATIONS[working.version];
+    if(!step)throw new Error('Invalid backup: missing migration step from version '+working.version);
+    const prevVersion=working.version;
+    step(working,now);
+    if(working.version<=prevVersion)throw new Error('Invalid backup: migration did not advance from version '+prevVersion);
+  }
+  validate(working);
+  for(const k of Object.keys(s)){
+    if(!Object.prototype.hasOwnProperty.call(working,k))delete s[k];
+  }
+  Object.assign(s,working);
+  return s;
 }
 function validate(s){
   const fail=msg=>{throw new Error('Invalid backup: '+msg);};
-  if(!s||(s.version!==1&&s.version!==2))fail('unsupported version');
+  if(!s||typeof s!=='object'||Array.isArray(s)||(s.version!==1&&s.version!==2))fail('unsupported version');
   if(!Array.isArray(s.exercises)||s.exercises.length<1||s.exercises.length>1000)fail('exercise list');
   const ids=new Set();
   const finite=(n,lo,hi)=>typeof n==='number'&&Number.isFinite(n)&&n>=lo&&n<=hi;
   for(const e of s.exercises){
-    if(typeof e.id!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(e.id)||['__proto__','constructor','prototype'].includes(e.id)||ids.has(e.id))fail('exercise IDs');ids.add(e.id);
-    if(typeof e.name!=='string'||!e.name.trim()||e.name.length>200||typeof e.muscle!=='string'||!e.muscle.trim()||e.muscle.length>80||typeof e.note!=='string'||e.note.length>2000||!['chest','back','legs','abs','shoulders','forearms'].includes(e.block)||!Number.isFinite(e.order)||!['weighted','bodyweight','timed'].includes(e.type)||!Object.keys(GROUPS).includes(e.group)||!['barbell','dumbbell','cable','machine','bodyweight'].includes(e.equipment))fail('exercise fields');
-    if(!Number.isInteger(e.sets)||!Number.isInteger(e.min)||!Number.isInteger(e.max)||!finite(e.sets,1,20)||!finite(e.min,1,3600)||!finite(e.max,e.min,3600)||!finite(e.increment,.01,100)||!finite(e.priority,1,3))fail('ranges');
-    if(e.rest!==null&&!finite(e.rest,0,1800))fail('rest');
+    if(!e||typeof e!=='object'||typeof e.id!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(e.id)||['__proto__','constructor','prototype'].includes(e.id)||ids.has(e.id))fail('exercise IDs');ids.add(e.id);
+    if(typeof e.name!=='string'||!e.name.trim()||e.name.length>200||typeof e.muscle!=='string'||!e.muscle.trim()||e.muscle.length>80||(e.note!==undefined&&(typeof e.note!=='string'||e.note.length>2000))||!['chest','back','legs','abs','shoulders','forearms'].includes(e.block)||!Number.isFinite(e.order)||!['weighted','bodyweight','timed'].includes(e.type)||!Object.keys(GROUPS).includes(e.group)||!['barbell','dumbbell','cable','machine','bodyweight'].includes(e.equipment))fail('exercise fields');
+    if(!Number.isInteger(e.sets)||!Number.isInteger(e.min)||!Number.isInteger(e.max)||!finite(e.sets,1,20)||!finite(e.min,1,3600)||!finite(e.max,e.min,3600)||!finite(e.increment,.01,100)||(e.priority!==undefined&&!finite(e.priority,1,3)))fail('ranges');
+    if(e.rest!==null&&e.rest!==undefined&&!finite(e.rest,0,1800))fail('rest');
     if(e.equipmentTag!==undefined&&(typeof e.equipmentTag!=='string'||e.equipmentTag.length>120))fail('equipment tag');
-    if(!Array.isArray(e.substitutes)||e.substitutes.some(x=>typeof x!=='string'))fail('substitutes');
+    if(e.substitutes!==undefined&&(!Array.isArray(e.substitutes)||e.substitutes.some(x=>typeof x!=='string')))fail('substitutes');
   }
-  for(const e of s.exercises)if(e.substitutes.some(id=>!ids.has(id)||id===e.id))fail('unknown substitute');
-  if(!s.settings||!s.targets||Array.isArray(s.targets)||!s.pairOverrides||Array.isArray(s.pairOverrides)||!s.suggestions||Array.isArray(s.suggestions)||!Array.isArray(s.sessions)||s.sessions.length>10000||!Array.isArray(s.bodyweights))fail('missing data');
+  for(const e of s.exercises)if((e.substitutes||[]).some(id=>!ids.has(id)||id===e.id))fail('unknown substitute');
+  if(!s.settings||typeof s.settings!=='object'||Array.isArray(s.settings)||!s.targets||typeof s.targets!=='object'||Array.isArray(s.targets)||(s.pairOverrides!==undefined&&(!s.pairOverrides||typeof s.pairOverrides!=='object'||Array.isArray(s.pairOverrides)))||(s.suggestions!==undefined&&(!s.suggestions||typeof s.suggestions!=='object'||Array.isArray(s.suggestions)))||(s.sessions!==undefined&&(!Array.isArray(s.sessions)||s.sessions.length>10000))||(s.bodyweights!==undefined&&!Array.isArray(s.bodyweights)))fail('missing data');
   for(const id of ids){
     const t=s.targets[id];
-    if(!t||(t.weight!==null&&!finite(t.weight,0,1000))||!Number.isInteger(t.reps)||!finite(t.reps,1,3600))fail('targets');
+    if(!t||typeof t!=='object'||Array.isArray(t)||(t.weight!==null&&!finite(t.weight,0,1000))||!Number.isInteger(t.reps)||!finite(t.reps,1,3600))fail('targets');
     // Manual overrides are stored with an explicit flag; older backups simply omit it.
     if(t.manual!==undefined&&typeof t.manual!=='boolean')fail('targets');
-    if(t.overriddenAt!==undefined&&!finite(t.overriddenAt,0,1e14))fail('targets');
+    if(t.overriddenAt!==undefined&&t.overriddenAt!==null&&!finite(t.overriddenAt,0,1e14))fail('targets');
   }
-  for(const [k,v] of Object.entries(s.pairOverrides)){const pair=k.split('|');if(pair.length!==2||pair.some(id=>!ids.has(id))||typeof v!=='boolean')fail('pairing override');}
-  for(const [id,q] of Object.entries(s.suggestions)){
-    if(!ids.has(id)||!q||q.exerciseId!==id||!['hold','raise','reps','time','deload','variation'].includes(q.kind)||!finite(q.weight,0,1000)||!finite(q.reps,1,3600)||typeof q.reason!=='string'||typeof q.accepted!=='boolean')fail('progression suggestion');
+  for(const [k,v] of Object.entries(s.pairOverrides||{})){const pair=k.split('|');if(pair.length!==2||pair.some(id=>!ids.has(id))||typeof v!=='boolean')fail('pairing override');}
+  for(const [id,q] of Object.entries(s.suggestions||{})){
+    if(!ids.has(id)||!q||typeof q!=='object'||q.exerciseId!==id||!['hold','raise','reps','time','deload','variation'].includes(q.kind)||!finite(q.weight,0,1000)||!finite(q.reps,1,3600)||typeof q.reason!=='string'||typeof q.accepted!=='boolean')fail('progression suggestion');
     if(s.version===2){
       if(!DECISIONS.includes(q.decision))fail('progression decision');
       if(q.accepted!==(q.decision==='accepted'))fail('progression decision flag');
@@ -601,22 +717,24 @@ function validate(s){
     }
   }
   const cfg=s.settings;
-  for(const f of ['keepAwake','sound','vibrate','warmups','triples','effort'])if(typeof cfg[f]!=='boolean')fail('training preferences');
+  for(const f of ['keepAwake','sound','vibrate','warmups','triples','effort'])if(cfg[f]!==undefined&&typeof cfg[f]!=='boolean')fail('training preferences');
   for(const field of ['dumbbells','cables','machines','addedLoads'])if(!Array.isArray(cfg[field])||!cfg[field].length||cfg[field].length>1000||cfg[field].some(x=>!finite(x,0,1000)))fail('equipment weights');
-  if(!Array.isArray(cfg.plates)||cfg.plates.length>20||cfg.plates.some(p=>!finite(p.weight,.1,100)||!Number.isInteger(p.pairs)||p.pairs<0||p.pairs>12)||!finite(cfg.barWeight,0,100))fail('plates');
-  for(const f of ['rest','transition','warmupRest'])if(!finite(cfg[f],0,1800))fail('timer settings');
-  if(!finite(cfg.safeJump,0,100)||!finite(cfg.stallSessions,2,20)||!Array.isArray(cfg.selectedBlocks)||cfg.selectedBlocks.some(id=>!['chest','back','legs','abs','shoulders','forearms'].includes(id))||(cfg.budget!==null&&!finite(cfg.budget,5,240))||!cfg.reminders||!Array.isArray(cfg.reminders.days)||cfg.reminders.days.some(d=>!Number.isInteger(d)||d<0||d>6)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.reminders.time))fail('settings');
-  for(const b of s.bodyweights)if(!finite(b.weight,1,500)||!/^\d{4}-\d{2}-\d{2}$/.test(b.date)||!Number.isFinite(new Date(b.date+'T12:00:00').getTime()))fail('bodyweight log');
-  for(const sess of [...s.sessions,...(s.session?[s.session]:[])]){
-    if(!sess||typeof sess.id!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(sess.id)||!Array.isArray(sess.blocks)||sess.blocks.some(id=>!['chest','back','legs','abs','shoulders','forearms'].includes(id))||!finite(sess.startedAt,0,1e14)||!Array.isArray(sess.entries)||!Array.isArray(sess.records)||!Array.isArray(sess.queue))fail('session');
+  if(!Array.isArray(cfg.plates)||cfg.plates.length>20||cfg.plates.some(p=>!p||!finite(p.weight,.1,100)||!Number.isInteger(p.pairs)||p.pairs<0||p.pairs>12)||!finite(cfg.barWeight,0,100))fail('plates');
+  for(const f of ['rest','transition','warmupRest'])if(cfg[f]!==undefined&&!finite(cfg[f],0,1800))fail('timer settings');
+  if((cfg.safeJump!==undefined&&!finite(cfg.safeJump,0,100))||(cfg.stallSessions!==undefined&&!finite(cfg.stallSessions,2,20))||(cfg.selectedBlocks!==undefined&&(!Array.isArray(cfg.selectedBlocks)||cfg.selectedBlocks.some(id=>!['chest','back','legs','abs','shoulders','forearms'].includes(id))))||(cfg.budget!==null&&cfg.budget!==undefined&&!finite(cfg.budget,5,240))||(cfg.reminders!==undefined&&(!cfg.reminders||!Array.isArray(cfg.reminders.days)||cfg.reminders.days.some(d=>!Number.isInteger(d)||d<0||d>6)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.reminders.time))))fail('settings');
+  for(const b of (s.bodyweights||[]))if(!b||!finite(b.weight,1,500)||!/^\d{4}-\d{2}-\d{2}$/.test(b.date)||!Number.isFinite(new Date(b.date+'T12:00:00').getTime()))fail('bodyweight log');
+  for(const sess of [...(s.sessions||[]),...(s.session?[s.session]:[])]){
+    const isActive=sess===s.session;
+    const queue=sess&&sess.queue===undefined&&!isActive?[]:sess&&sess.queue;
+    if(!sess||typeof sess!=='object'||typeof sess.id!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(sess.id)||!Array.isArray(sess.blocks)||sess.blocks.some(id=>!['chest','back','legs','abs','shoulders','forearms'].includes(id))||!finite(sess.startedAt,0,1e14)||!Array.isArray(sess.entries)||!Array.isArray(sess.records)||!Array.isArray(queue))fail('session');
     for(const en of sess.entries){
-      if(!ids.has(en.exerciseId)||!ids.has(en.sourceId)||!Number.isInteger(en.sets)||!finite(en.sets,1,20)||typeof en.id!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(en.id)||typeof en.skipped!=='boolean'||!finite(en.targetWeight,0,1000)||!finite(en.targetReps,1,3600))fail('session exercise');
+      if(!en||!ids.has(en.exerciseId)||!ids.has(en.sourceId)||!Number.isInteger(en.sets)||!finite(en.sets,1,20)||typeof en.id!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(en.id)||typeof en.skipped!=='boolean'||!finite(en.targetWeight,0,1000)||!finite(en.targetReps,1,3600))fail('session exercise');
       if(en.manualTarget!==undefined&&typeof en.manualTarget!=='boolean')fail('session exercise');
     }
-    for(const r of [...sess.records,...sess.queue])if(!ids.has(r.exerciseId)||!finite(r.weight,0,1000)||!finite(r.reps,0,3600)||typeof r.entryId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(r.entryId)||!sess.entries.some(en=>en.id===r.entryId))fail('set data');
-    for(const r of sess.records)if(typeof r.confirmed!=='boolean'||typeof r.warmup!=='boolean'||(r.rir!==null&&(!Number.isInteger(r.rir)||r.rir<0||r.rir>3))||typeof r.note!=='string')fail('logged set');
-    if(sess===s.session&&sess.records.some(r=>!r.task||typeof r.task.exerciseId!=='string'))fail('active set undo data');
-    if(sess.pendingLogId!==null&&!sess.records.some(r=>r.id===sess.pendingLogId))fail('pending log');
+    for(const r of [...sess.records,...queue])if(!r||!ids.has(r.exerciseId)||!finite(r.weight,0,1000)||!finite(r.reps,0,3600)||typeof r.entryId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(r.entryId)||!sess.entries.some(en=>en.id===r.entryId))fail('set data');
+    for(const r of sess.records)if(typeof r.confirmed!=='boolean'||typeof r.warmup!=='boolean'||(r.rir!==null&&r.rir!==undefined&&(!Number.isInteger(r.rir)||r.rir<0||r.rir>3))||(r.note!==undefined&&typeof r.note!=='string'))fail('logged set');
+    if(isActive&&sess.records.some(r=>!r.task||typeof r.task.exerciseId!=='string'))fail('active set undo data');
+    if(sess.pendingLogId!==null&&sess.pendingLogId!==undefined&&!sess.records.some(r=>r.id===sess.pendingLogId))fail('pending log');
     if(sess.timer&&(!finite(sess.timer.deadline,0,1e14)||!finite(sess.timer.total,0,86400)))fail('active timer');
     if(sess.workTimer){
       const w=sess.workTimer;
@@ -627,7 +745,312 @@ function validate(s){
   }
   return true;
 }
-const api={GROUPS,LIMITS,clone,uid,ex,key,canPair,loadable,roundWeight,target,isManual,setTarget,rest,makeEntries,planEntries,plan,newSession,bodyweight,completeSet,startWork,finishWork,cancelWork,undoSet,fullRecords,exerciseHistory,lastRecords,suggestion,finishSession,accept,substitute,skip,actualLoad,epley,stats,stalled,weeklyVolume,localDate,streak,validate,migrate,
+function validTargetRecord(t){
+  const finite=(n,lo,hi)=>typeof n==='number'&&Number.isFinite(n)&&n>=lo&&n<=hi;
+  if(!t||typeof t!=='object'||Array.isArray(t))return false;
+  if(t.weight!==null&&t.weight!==undefined&&!finite(t.weight,0,1000))return false;
+  if(!Number.isInteger(t.reps)||!finite(t.reps,1,3600))return false;
+  if(t.manual!==undefined&&typeof t.manual!=='boolean')return false;
+  if(t.overriddenAt!==undefined&&t.overriddenAt!==null&&!finite(t.overriddenAt,0,1e14))return false;
+  return true;
+}
+function validExerciseRecord(e){
+  const finite=(n,lo,hi)=>typeof n==='number'&&Number.isFinite(n)&&n>=lo&&n<=hi;
+  if(!e||typeof e!=='object'||Array.isArray(e))return false;
+  if(typeof e.id!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(e.id)||['__proto__','constructor','prototype'].includes(e.id))return false;
+  if(typeof e.name!=='string'||!e.name.trim()||e.name.length>200||typeof e.muscle!=='string'||!e.muscle.trim()||e.muscle.length>80)return false;
+  if(e.note!==undefined&&(typeof e.note!=='string'||e.note.length>2000))return false;
+  if(!['chest','back','legs','abs','shoulders','forearms'].includes(e.block)||!Number.isFinite(e.order)||!['weighted','bodyweight','timed'].includes(e.type)||!Object.keys(GROUPS).includes(e.group)||!['barbell','dumbbell','cable','machine','bodyweight'].includes(e.equipment))return false;
+  if(!Number.isInteger(e.sets)||!Number.isInteger(e.min)||!Number.isInteger(e.max)||!finite(e.sets,1,20)||!finite(e.min,1,3600)||!finite(e.max,e.min,3600)||!finite(e.increment,.01,100)||(e.priority!==undefined&&!finite(e.priority,1,3)))return false;
+  if(e.rest!==null&&e.rest!==undefined&&!finite(e.rest,0,1800))return false;
+  if(e.equipmentTag!==undefined&&(typeof e.equipmentTag!=='string'||e.equipmentTag.length>120))return false;
+  return true;
+}
+function validSessionRecord(sess,ids,isActive=false){
+  const finite=(n,lo,hi)=>typeof n==='number'&&Number.isFinite(n)&&n>=lo&&n<=hi;
+  if(!sess||typeof sess!=='object'||Array.isArray(sess))return false;
+  if(typeof sess.id!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(sess.id))return false;
+  const blocks=sess.blocks===undefined?[]:sess.blocks;
+  const queue=sess.queue===undefined&&!isActive?[]:sess.queue;
+  if(!Array.isArray(blocks)||blocks.some(id=>!['chest','back','legs','abs','shoulders','forearms'].includes(id)))return false;
+  if(!finite(sess.startedAt,0,1e14)||!Array.isArray(sess.entries)||!Array.isArray(sess.records)||!Array.isArray(queue))return false;
+  for(const en of sess.entries){
+    if(!en||typeof en!=='object'||!ids.has(en.exerciseId)||!ids.has(en.sourceId)||!Number.isInteger(en.sets)||!finite(en.sets,1,20)||typeof en.id!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(en.id)||(en.skipped!==undefined&&typeof en.skipped!=='boolean')||!finite(en.targetWeight,0,1000)||!finite(en.targetReps,1,3600))return false;
+    if(en.manualTarget!==undefined&&typeof en.manualTarget!=='boolean')return false;
+  }
+  for(const r of [...sess.records,...queue]){
+    if(!r||typeof r!=='object'||!ids.has(r.exerciseId)||!finite(r.weight,0,1000)||!finite(r.reps,0,3600)||typeof r.entryId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(r.entryId)||!sess.entries.some(en=>en.id===r.entryId))return false;
+  }
+  for(const r of sess.records){
+    if((r.confirmed!==undefined&&typeof r.confirmed!=='boolean')||(r.warmup!==undefined&&typeof r.warmup!=='boolean')||(r.rir!==null&&r.rir!==undefined&&(!Number.isInteger(r.rir)||r.rir<0||r.rir>3))||(r.note!==undefined&&typeof r.note!=='string')||(r.early!==undefined&&typeof r.early!=='boolean'))return false;
+  }
+  if(isActive&&sess.records.some(r=>!r.task||typeof r.task.exerciseId!=='string'))return false;
+  if(sess.pendingLogId!==null&&sess.pendingLogId!==undefined&&!sess.records.some(r=>r.id===sess.pendingLogId))return false;
+  if(sess.timer&&(!finite(sess.timer.deadline,0,1e14)||!finite(sess.timer.total,0,86400)))return false;
+  if(sess.workTimer){
+    const w=sess.workTimer;
+    if(typeof w.taskId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(w.taskId)||typeof w.entryId!=='string'||!finite(w.deadline,0,1e14)||!finite(w.total,1,3600)||!finite(w.startedAt,0,1e14))return false;
+    if(sess.timer)return false;
+  }
+  return true;
+}
+/**
+ * Classifies a raw workspace string without mutating anything.
+ * Categories:
+ *   - 'valid'               current schema, passes validation (including unknown/missing-optional fields)
+ *   - 'migrated'            older supported schema, cleanly migrated and validated
+ *   - 'corrupt-json'        genuinely corrupt JSON syntax
+ *   - 'storage-read-error'  native SQLite read error sentinel
+ *   - 'invalid-document'    JSON parsed, but root is not an object or lacks core structure
+ *   - 'unsupported-version' missing, non-integer, or unsupported schema version
+ *   - 'invalid-records'     supported schema version with one or more invalid individual records
+ */
+function inspectWorkspace(raw){
+  if(typeof raw!=='string'){
+    return {ok:false,category:'corrupt-json',error:'Workspace data is not a JSON string.',issues:[],canSalvage:false};
+  }
+  let parsed;
+  try{
+    parsed=JSON.parse(raw);
+  }catch(e){
+    return {ok:false,category:'corrupt-json',error:'Corrupt JSON: '+e.message,issues:[],canSalvage:false};
+  }
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)){
+    return {ok:false,category:'invalid-document',error:'Invalid backup: workspace must be a JSON object',issues:[],canSalvage:false};
+  }
+  if(parsed.storageError===true){
+    return {ok:false,category:'storage-read-error',error:'SQLite storage read error'+(parsed.nativeError?': '+parsed.nativeError:'.'),issues:[],canSalvage:false};
+  }
+  if(!Number.isInteger(parsed.version)||parsed.version<SCHEMA_MIN_VERSION||parsed.version>SCHEMA_CURRENT_VERSION){
+    const newer=Number.isInteger(parsed.version)&&parsed.version>SCHEMA_CURRENT_VERSION;
+    return {
+      ok:false,
+      category:'unsupported-version',
+      version:parsed.version,
+      newerVersion:newer,
+      error:newer
+        ? 'Invalid backup: unsupported version (saved by newer Forge schema v'+parsed.version+'; this build supports v'+SCHEMA_MIN_VERSION+'–v'+SCHEMA_CURRENT_VERSION+')'
+        : 'Invalid backup: unsupported version',
+      issues:[],
+      canSalvage:false
+    };
+  }
+  try{
+    const candidate=clone(parsed);
+    const fromVersion=candidate.version;
+    migrate(candidate);
+    return {
+      ok:true,
+      category:fromVersion<SCHEMA_CURRENT_VERSION?'migrated':'valid',
+      migratedFrom:fromVersion<SCHEMA_CURRENT_VERSION?fromVersion:null,
+      state:candidate,
+      error:null,
+      issues:[],
+      canSalvage:false
+    };
+  }catch(err){
+    if(!Array.isArray(parsed.exercises)||parsed.exercises.length===0){
+      return {ok:false,category:'invalid-document',error:err.message,issues:[],canSalvage:false};
+    }
+    const report=buildSalvagePlan(parsed);
+    return {
+      ok:false,
+      category:'invalid-records',
+      error:err.message,
+      issues:report.issues,
+      salvageSummary:report.summary,
+      canSalvage:report.recoverable
+    };
+  }
+}
+function loadWorkspace(raw){return inspectWorkspace(raw);}
+/**
+ * Builds an explicit user-confirmable salvage plan when individual records are invalid.
+ * Never called automatically on boot; only invoked when the user confirms recovery.
+ */
+function buildSalvagePlan(parsed){
+  const issues=[];
+  const exercises=[];
+  const ids=new Set();
+  if(Array.isArray(parsed.exercises)){
+    for(let i=0;i<parsed.exercises.length;i++){
+      const e=parsed.exercises[i];
+      if(validExerciseRecord(e)&&!ids.has(e.id)){
+        const copy=clone(e);
+        exercises.push(copy);
+        ids.add(copy.id);
+      }else{
+        issues.push({section:'exercises',id:e&&typeof e.id==='string'?e.id:'index-'+i,reason:'Invalid exercise definition'});
+      }
+    }
+  }
+  if(!exercises.length){
+    return {recoverable:false,issues,summary:null,state:null};
+  }
+  for(const e of exercises){
+    if(!Array.isArray(e.substitutes)){
+      if(e.substitutes!==undefined)issues.push({section:'substitutes',id:e.id,reason:'Malformed substitutes list'});
+      e.substitutes=[];
+    }else{
+      const validSubs=e.substitutes.filter(subId=>typeof subId==='string'&&ids.has(subId)&&subId!==e.id);
+      if(validSubs.length!==e.substitutes.length){
+        issues.push({section:'substitutes',id:e.id,reason:'Removed unknown substitute reference'});
+      }
+      e.substitutes=validSubs;
+    }
+  }
+  const targets={};
+  let validManualTargets=0,validConfiguredTargets=0;
+  const rawTargets=(parsed.targets&&typeof parsed.targets==='object'&&!Array.isArray(parsed.targets))?parsed.targets:{};
+  if(parsed.targets!==undefined&&(!parsed.targets||typeof parsed.targets!=='object'||Array.isArray(parsed.targets))){
+    issues.push({section:'targets',id:'root',reason:'Malformed targets container'});
+  }
+  for(const e of exercises){
+    if(Object.prototype.hasOwnProperty.call(rawTargets,e.id)){
+      const t=rawTargets[e.id];
+      if(validTargetRecord(t)){
+        const tc=clone(t);
+        if(tc.weight===undefined)tc.weight=e.equipment==='bodyweight'&&tc.manual!==true?0:null;
+        targets[e.id]=tc;
+        if(tc.manual===true)validManualTargets++;
+        else if(tc.weight!==null&&(e.equipment!=='bodyweight'||tc.weight!==0||tc.reps!==e.min))validConfiguredTargets++;
+      }else{
+        issues.push({section:'targets',id:e.id,reason:'Invalid target record'});
+        targets[e.id]={weight:e.equipment==='bodyweight'?0:null,reps:e.min};
+      }
+    }else{
+      targets[e.id]={weight:e.equipment==='bodyweight'?0:null,reps:e.min};
+    }
+  }
+  const defs=DEFAULT_SETTINGS();
+  const rawCfg=(parsed.settings&&typeof parsed.settings==='object'&&!Array.isArray(parsed.settings))?clone(parsed.settings):{};
+  const finite=(n,lo,hi)=>typeof n==='number'&&Number.isFinite(n)&&n>=lo&&n<=hi;
+  for(const f of ['keepAwake','sound','vibrate','warmups','triples','effort']){
+    if(typeof rawCfg[f]!=='boolean'){if(rawCfg[f]!==undefined)issues.push({section:'settings',id:f,reason:'Invalid boolean preference'});rawCfg[f]=defs[f];}
+  }
+  for(const field of ['dumbbells','cables','machines','addedLoads']){
+    if(!Array.isArray(rawCfg[field])||!rawCfg[field].length||rawCfg[field].length>1000||rawCfg[field].some(x=>!finite(x,0,1000))){
+      if(rawCfg[field]!==undefined)issues.push({section:'settings',id:field,reason:'Invalid equipment load list'});
+      rawCfg[field]=defs[field];
+    }
+  }
+  if(!Array.isArray(rawCfg.plates)||rawCfg.plates.length>20||rawCfg.plates.some(p=>!p||!finite(p.weight,.1,100)||!Number.isInteger(p.pairs)||p.pairs<0||p.pairs>12)){
+    if(rawCfg.plates!==undefined)issues.push({section:'settings',id:'plates',reason:'Invalid plate configuration'});
+    rawCfg.plates=defs.plates;
+  }
+  if(!finite(rawCfg.barWeight,0,100)){if(rawCfg.barWeight!==undefined)issues.push({section:'settings',id:'barWeight',reason:'Invalid bar weight'});rawCfg.barWeight=defs.barWeight;}
+  for(const f of ['rest','transition','warmupRest']){
+    if(!finite(rawCfg[f],0,1800)){if(rawCfg[f]!==undefined)issues.push({section:'settings',id:f,reason:'Invalid timer setting'});rawCfg[f]=defs[f];}
+  }
+  if(!finite(rawCfg.safeJump,0,100)){if(rawCfg.safeJump!==undefined)issues.push({section:'settings',id:'safeJump',reason:'Invalid safeJump'});rawCfg.safeJump=defs.safeJump;}
+  if(!finite(rawCfg.stallSessions,2,20)){if(rawCfg.stallSessions!==undefined)issues.push({section:'settings',id:'stallSessions',reason:'Invalid stallSessions'});rawCfg.stallSessions=defs.stallSessions;}
+  if(!Array.isArray(rawCfg.selectedBlocks)||rawCfg.selectedBlocks.some(id=>!['chest','back','legs','abs','shoulders','forearms'].includes(id))){
+    if(rawCfg.selectedBlocks!==undefined)issues.push({section:'settings',id:'selectedBlocks',reason:'Invalid selectedBlocks'});
+    rawCfg.selectedBlocks=defs.selectedBlocks;
+  }
+  if(rawCfg.budget!==null&&rawCfg.budget!==undefined&&!finite(rawCfg.budget,5,240)){
+    issues.push({section:'settings',id:'budget',reason:'Invalid budget'});rawCfg.budget=null;
+  }else if(rawCfg.budget===undefined){rawCfg.budget=null;}
+  if(!rawCfg.reminders||!Array.isArray(rawCfg.reminders.days)||rawCfg.reminders.days.some(d=>!Number.isInteger(d)||d<0||d>6)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(rawCfg.reminders.time)){
+    if(rawCfg.reminders!==undefined)issues.push({section:'settings',id:'reminders',reason:'Invalid reminders'});
+    rawCfg.reminders=defs.reminders;
+  }
+  const pairOverrides={};
+  if(parsed.pairOverrides&&typeof parsed.pairOverrides==='object'&&!Array.isArray(parsed.pairOverrides)){
+    for(const [k,v] of Object.entries(parsed.pairOverrides)){
+      const pair=k.split('|');
+      if(pair.length===2&&pair.every(id=>ids.has(id))&&typeof v==='boolean')pairOverrides[k]=v;
+      else issues.push({section:'pairOverrides',id:k,reason:'Invalid pairing override'});
+    }
+  }
+  const bodyweights=[];
+  if(Array.isArray(parsed.bodyweights)){
+    for(let i=0;i<parsed.bodyweights.length;i++){
+      const b=parsed.bodyweights[i];
+      if(b&&finite(b.weight,1,500)&&/^\d{4}-\d{2}-\d{2}$/.test(b.date)&&Number.isFinite(new Date(b.date+'T12:00:00').getTime()))bodyweights.push(clone(b));
+      else issues.push({section:'bodyweights',id:'index-'+i,reason:'Invalid bodyweight entry'});
+    }
+  }
+  const sessions=[];
+  if(Array.isArray(parsed.sessions)){
+    for(let i=0;i<parsed.sessions.length;i++){
+      const sess=parsed.sessions[i];
+      if(validSessionRecord(sess,ids,false))sessions.push(clone(sess));
+      else issues.push({section:'sessions',id:sess&&typeof sess.id==='string'?sess.id:'index-'+i,reason:'Invalid historical session'});
+    }
+  }
+  let activeSession=null;
+  if(parsed.session!==null&&parsed.session!==undefined){
+    if(validSessionRecord(parsed.session,ids,true))activeSession=clone(parsed.session);
+    else issues.push({section:'session',id:'active',reason:'Invalid active session state'});
+  }
+  const suggestions={};
+  if(parsed.suggestions&&typeof parsed.suggestions==='object'&&!Array.isArray(parsed.suggestions)){
+    for(const [id,q] of Object.entries(parsed.suggestions)){
+      if(ids.has(id)&&q&&typeof q==='object'&&!Array.isArray(q)&&q.exerciseId===id&&['hold','raise','reps','time','deload','variation'].includes(q.kind)&&finite(q.weight,0,1000)&&finite(q.reps,1,3600)&&typeof q.reason==='string'&&(typeof q.accepted==='boolean'||DECISIONS.includes(q.decision))){
+        const qc=clone(q);
+        const dec=DECISIONS.includes(qc.decision)?qc.decision:(qc.accepted===true?'accepted':'pending');
+        qc.decision=dec;
+        qc.accepted=(dec==='accepted');
+        if(qc.sourceSessionId!==null&&qc.sourceSessionId!==undefined&&(typeof qc.sourceSessionId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(qc.sourceSessionId))){
+          qc.sourceSessionId=(typeof qc.sessionId==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(qc.sessionId))?qc.sessionId:null;
+        }
+        for(const f of ['createdAt','decidedAt','deferredAt','rejectedAt','manualOverrideAt']){
+          if(qc[f]!==null&&qc[f]!==undefined&&!finite(qc[f],0,1e14))delete qc[f];
+        }
+        if(qc.signature!==undefined&&typeof qc.signature!=='string')delete qc.signature;
+        suggestions[id]=qc;
+      }else{
+        issues.push({section:'suggestions',id,reason:'Invalid progression suggestion'});
+      }
+    }
+  }
+  const base={};
+  for(const [k,v] of Object.entries(parsed)){
+    if(!['version','exercises','targets','settings','pairOverrides','bodyweights','sessions','session','suggestions'].includes(k)){
+      base[k]=clone(v);
+    }
+  }
+  const salvaged={
+    ...base,
+    version:parsed.version===1?1:2,
+    createdAt:finite(parsed.createdAt,0,1e14)?parsed.createdAt:Date.now(),
+    updatedAt:Date.now(),
+    exercises,
+    targets,
+    suggestions,
+    sessions,
+    session:activeSession,
+    bodyweights,
+    pairOverrides,
+    settings:rawCfg
+  };
+  try{
+    migrate(salvaged);
+    validate(salvaged);
+    return {
+      recoverable:true,
+      issues,
+      summary:{
+        exercises:exercises.length,
+        manualTargets:validManualTargets,
+        configuredTargets:validConfiguredTargets,
+        sessions:sessions.length,
+        quarantinedRecordCount:issues.length
+      },
+      state:salvaged
+    };
+  }catch(e){
+    return {recoverable:false,issues,summary:null,state:null};
+  }
+}
+function salvageWorkspace(raw){
+  const parsed=typeof raw==='string'?JSON.parse(raw):clone(raw);
+  const plan=buildSalvagePlan(parsed);
+  if(!plan.recoverable||!plan.state)throw new Error('Workspace could not be safely salvaged.');
+  return plan;
+}
+const api={GROUPS,LIMITS,SCHEMA_MIN_VERSION,SCHEMA_CURRENT_VERSION,clone,uid,ex,key,canPair,loadable,roundWeight,target,isManual,setTarget,rest,makeEntries,planEntries,plan,newSession,bodyweight,completeSet,startWork,finishWork,cancelWork,undoSet,fullRecords,exerciseHistory,lastRecords,suggestion,finishSession,accept,substitute,skip,actualLoad,epley,stats,stalled,weeklyVolume,localDate,streak,validate,migrate,inspectWorkspace,loadWorkspace,salvageWorkspace,
   DECISIONS,suggestionSignature,outstanding,decided,normalizeSuggestion,recordSuggestions,retireSuggestions,recomputeSuggestions,outstandingSuggestions,findSuggestion,defer,reject};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.ForgeEngine=api;
 })(typeof window!=='undefined'?window:globalThis);

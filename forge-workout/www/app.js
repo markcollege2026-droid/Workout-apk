@@ -99,17 +99,17 @@ A.importData=text=>{
   }catch(e){A.toast('Restore rejected: '+e.message,7000);}
 };
 // Restoring the previous workspace is validated before anything is written, and the
-// current workspace is preserved as the new recovery copy first.
+// current workspace is preserved (in row 2 when healthy, or in quarantine when unreadable).
 A.restorePreviousWorkspace=text=>{
   const parsed=JSON.parse(text);
   E.migrate(parsed);
   E.validate(parsed);
   A.captureLog();
-  // Storage is swapped first: if it fails, nothing local has changed yet and the
+  // Storage is swapped and verified first: if it fails, nothing local has changed yet and
   // running timers are left alone.
-  A.Store.restorePrevious(text);
+  const persisted=A.Store.restorePrevious(text);
   A.cancelTimer();A.cancelWorkTimer();
-  A.Store.state=E.clone(parsed);
+  A.Store.state=E.clone(persisted||parsed);
   if(!A.Store.state.session)A.Store.state.session=null;
   A.ui.planned=null;A.ui.lastCommitted=null;A.ui.progressExercise=A.Store.state.exercises[0]?.id||'bench-press';
   const session=A.Store.state.session;
@@ -125,13 +125,46 @@ A.restorePreviousWorkspace=text=>{
 };
 const actions={
   'nav':d=>{A.captureLog();A.save();A.navigate(d.route);},
+  'open-storage-recovery':()=>A.openStorageRecovery(),
+  'export-raw-unreadable':()=>{
+    const raw=A.Store.rawUnreadable;
+    if(!raw){A.toast('No raw workspace data is available to export.');return;}
+    const name='forge-unreadable-raw-'+E.localDate()+'.json';
+    if(A.Store.native){root.Native.exportBackup(raw,name);A.toast('Choose where to save the raw workspace file.');}
+    else{const url=URL.createObjectURL(new Blob([raw],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);A.toast('Raw workspace file exported.');}
+  },
+  'salvage-preview':()=>A.openSalvagePreview(),
+  'salvage-confirm':()=>{
+    try{
+      if(!A.Store.rawUnreadable)throw new Error('No raw workspace available to recover.');
+      const plan=E.salvageWorkspace(A.Store.rawUnreadable);
+      const persisted=A.Store.replaceState(plan.state,{reason:'salvage-invalid-records'});
+      A.cancelTimer();A.cancelWorkTimer();
+      A.ui.planned=null;A.ui.lastCommitted=null;A.ui.progressExercise=persisted.exercises[0]?.id||'bench-press';
+      syncReminders();if(persisted.session?.timer)A.scheduleTimer();if(persisted.session?.workTimer)A.scheduleWorkTimer();
+      A.close();A.navigate(persisted.session?'session':'today');
+      A.toast('Recovered intact workspace ('+plan.summary.manualTargets+' manual target(s) preserved). Original raw data archived safely.',8000);
+    }catch(e){A.toast('Recovery failed: '+e.message+' Your saved data was not changed.',9000);}
+  },
+  'reset-locked-prompt':()=>A.openResetLockedPrompt(),
+  'reset-locked-confirm':()=>{
+    try{
+      const fresh=A.Seed.createState();
+      A.Store.replaceState(fresh,{reason:'explicit-user-reset'});
+      A.cancelTimer();A.cancelWorkTimer();
+      A.ui.planned=null;A.ui.lastCommitted=null;A.ui.progressExercise=fresh.exercises[0].id;
+      syncReminders();A.close();A.navigate('today');
+      A.toast('Unreadable workspace archived in local quarantine and fresh workspace started.',7000);
+    }catch(e){A.toast('Could not reset workspace: '+e.message+' Your saved data was not changed.',9000);}
+  },
   'recover-previous':()=>A.openRecovery(),
   'recover-confirm':()=>{
     const data=A.ui.modal.data;
+    const wasLocked=A.Store.locked;
     try{
       const restored=A.restorePreviousWorkspace(data.text);
       A.close();A.navigate(restored.session?'session':'today');
-      A.toast('Previous workspace restored. The workspace you were using is kept as the new recovery copy.',7000);
+      A.toast(wasLocked?'Previous workspace restored. Unreadable workspace archived in local quarantine.':'Previous workspace restored. The workspace you were using is kept as the new recovery copy.',7000);
     }catch(e){A.toast('Recovery failed: '+e.message+' Your current workspace is unchanged.',9000);}
   },
   'close-modal':()=>{if(A.ui.modal?.type==='review')A.ui.reviewed=true;A.close();},
@@ -379,10 +412,19 @@ const actions={
   },
   'import':()=>{if(A.Store.native)root.Native.importBackup();else $('backup-file').click();},
   'restore-confirm':()=>{
-    const imported=E.clone(A.ui.modal.data.imported);A.cancelTimer();A.Store.state=imported;A.ui.planned=null;A.ui.lastCommitted=null;A.ui.progressExercise=imported.exercises[0].id;
-    if(imported.session?.timer&&imported.session.timer.deadline<=Date.now())imported.session.timer=null;
-    if(imported.session){if(!imported.session.workTimer||imported.session.workTimer.deadline<=Date.now())imported.session.workTimer=null;}
-    A.save();syncReminders();if(imported.session?.timer)A.scheduleTimer();if(imported.session?.workTimer)A.scheduleWorkTimer();A.close();A.navigate(imported.session?'session':'today');A.toast('Workspace restored. All data stays on this device.');
+    try{
+      const imported=E.clone(A.ui.modal.data.imported);
+      if(imported.session?.timer&&imported.session.timer.deadline<=Date.now())imported.session.timer=null;
+      if(imported.session){if(!imported.session.workTimer||imported.session.workTimer.deadline<=Date.now())imported.session.workTimer=null;}
+      const persisted=A.Store.replaceState(imported,{reason:'import-backup'});
+      A.cancelTimer();A.cancelWorkTimer();
+      A.ui.planned=null;A.ui.lastCommitted=null;A.ui.progressExercise=persisted.exercises[0].id;
+      syncReminders();if(persisted.session?.timer)A.scheduleTimer();if(persisted.session?.workTimer)A.scheduleWorkTimer();
+      A.close();A.navigate(persisted.session?'session':'today');
+      A.toast('Workspace restored. All data stays on this device.');
+    }catch(e){
+      A.toast('Restore failed: '+e.message+' Your current workspace is unchanged.',9000);
+    }
   }
 };
 A.actions=actions;
@@ -493,6 +535,6 @@ if(A.s().session){
   if(!workResumed)A.toast('Workout resumed. Your last set is safe.',4000);
   A.render();
 }
-if(!A.Store.error)A.save();
-if(A.Store.error)A.dialog('storage-error','A storage file needs attention.',`<p class="intro">Your saved state could not be read: ${h(A.Store.error)}. Restore a valid JSON backup in Settings. The app has not overwritten the unreadable state; continuing and making changes creates a new state.</p>`,`<button class="btn ghost" data-action="import">Restore a backup</button><button class="btn primary" data-action="close-modal">Continue with a fresh workspace</button>`);
+if(!A.Store.error&&!A.Store.locked)A.save();
+if(A.Store.error||A.Store.locked)A.openStorageRecovery();
 })(window);

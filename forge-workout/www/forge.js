@@ -859,55 +859,185 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     return count;
   }
-  function migrate(s, now = Date.now()) {
-    var _a;
-    if (!s || typeof s !== "object") return s;
-    const stored = s.suggestions;
-    if (stored && !Array.isArray(stored)) for (const [id, q] of Object.entries(stored)) {
-      if (!q || typeof q !== "object") continue;
-      const normalized = normalizeSuggestion(q);
-      if (q.decision && DECISIONS.includes(q.decision)) normalized.decision = q.decision;
-      else normalized.decision = q.accepted === true ? "accepted" : "pending";
-      if (typeof normalized.sourceSessionId !== "string") {
-        normalized.sourceSessionId = typeof q.sessionId === "string" ? q.sessionId : null;
+  const SCHEMA_MIN_VERSION = 1, SCHEMA_CURRENT_VERSION = 2;
+  const DEFAULT_SETTINGS = () => ({
+    rest: 90,
+    transition: 10,
+    warmupRest: 45,
+    keepAwake: true,
+    sound: true,
+    vibrate: true,
+    warmups: true,
+    triples: false,
+    effort: true,
+    safeJump: 5,
+    stallSessions: 3,
+    barWeight: 20,
+    plates: [{ weight: 1.25, pairs: 2 }, { weight: 2.5, pairs: 2 }, { weight: 5, pairs: 2 }, { weight: 10, pairs: 2 }, { weight: 15, pairs: 2 }, { weight: 20, pairs: 2 }],
+    dumbbells: [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40],
+    cables: Array.from({ length: 40 }, (_, i) => 5 + i * 2.5),
+    machines: Array.from({ length: 30 }, (_, i) => 5 + i * 5),
+    addedLoads: [0, 1.25, 2.5, 5, 7.5, 10, 12.5, 15, 17.5, 20, 25, 30, 35, 40, 45, 50],
+    reminders: { days: [], time: "18:00" },
+    selectedBlocks: ["chest", "back"],
+    budget: null
+  });
+  function fillOptionalDefaults(s) {
+    if (!s || typeof s !== "object" || Array.isArray(s)) return s;
+    if (s.pairOverrides === void 0) s.pairOverrides = {};
+    if (s.suggestions === void 0) s.suggestions = {};
+    if (s.sessions === void 0) s.sessions = [];
+    if (s.session === void 0) s.session = null;
+    if (s.bodyweights === void 0) s.bodyweights = [];
+    if (Array.isArray(s.exercises)) {
+      for (const e of s.exercises) {
+        if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+        if (e.note === void 0) e.note = "";
+        if (e.rest === void 0) e.rest = null;
+        if (e.substitutes === void 0) e.substitutes = [];
+        if (e.compound === void 0) e.compound = false;
+        if (e.warmup === void 0) e.warmup = false;
+        if (e.primary === void 0) e.primary = true;
+        if (e.active === void 0) e.active = true;
+        if (e.priority === void 0) e.priority = e.compound ? 1 : 2;
+        if (e.suggested === void 0) e.suggested = e.equipment === "bodyweight" ? 0 : 10;
       }
-      if (!normalized.acceptedAt) normalized.acceptedAt = normalized.decision === "accepted" ? (_a = normalized.decidedAt) != null ? _a : null : null;
-      stored[id] = normalized;
+      if (s.targets && typeof s.targets === "object" && !Array.isArray(s.targets)) {
+        for (const e of s.exercises) {
+          if (!e || typeof e.id !== "string" || ["__proto__", "constructor", "prototype"].includes(e.id)) continue;
+          if (!Object.prototype.hasOwnProperty.call(s.targets, e.id)) {
+            s.targets[e.id] = { weight: e.equipment === "bodyweight" ? 0 : null, reps: Number.isInteger(e.min) && e.min >= 1 ? e.min : 8 };
+          } else if (s.targets[e.id] && typeof s.targets[e.id] === "object" && !Array.isArray(s.targets[e.id]) && s.targets[e.id].weight === void 0) {
+            s.targets[e.id].weight = e.equipment === "bodyweight" && s.targets[e.id].manual !== true ? 0 : null;
+          }
+        }
+      }
+    }
+    if (s.settings && typeof s.settings === "object" && !Array.isArray(s.settings)) {
+      const defs = DEFAULT_SETTINGS();
+      for (const [k, v] of Object.entries(defs)) {
+        if (s.settings[k] === void 0) s.settings[k] = v;
+      }
+      if (s.settings.reminders && typeof s.settings.reminders === "object" && !Array.isArray(s.settings.reminders)) {
+        if (s.settings.reminders.days === void 0) s.settings.reminders.days = [];
+        if (s.settings.reminders.time === void 0) s.settings.reminders.time = "18:00";
+      }
+    }
+    if (Array.isArray(s.sessions)) {
+      for (const sess of s.sessions) {
+        if (!sess || typeof sess !== "object" || Array.isArray(sess)) continue;
+        if (sess.queue === void 0) sess.queue = [];
+        if (sess.pendingLogId === void 0) sess.pendingLogId = null;
+        if (sess.timer === void 0) sess.timer = null;
+        if (sess.note === void 0) sess.note = "";
+        if (sess.blocks === void 0) sess.blocks = [];
+        if (Array.isArray(sess.entries)) for (const en of sess.entries) {
+          if (en && typeof en === "object" && en.skipped === void 0) en.skipped = false;
+        }
+        if (Array.isArray(sess.records)) for (const r of sess.records) {
+          if (!r || typeof r !== "object") continue;
+          if (r.confirmed === void 0) r.confirmed = true;
+          if (r.warmup === void 0) r.warmup = false;
+          if (r.rir === void 0) r.rir = null;
+          if (r.note === void 0) r.note = "";
+          if (r.failed === void 0) r.failed = false;
+        }
+      }
+    }
+    if (s.session && typeof s.session === "object" && !Array.isArray(s.session)) {
+      const sess = s.session;
+      if (sess.pendingLogId === void 0) sess.pendingLogId = null;
+      if (sess.timer === void 0) sess.timer = null;
+      if (sess.note === void 0) sess.note = "";
+      if (Array.isArray(sess.entries)) for (const en of sess.entries) {
+        if (en && typeof en === "object" && en.skipped === void 0) en.skipped = false;
+      }
+      if (Array.isArray(sess.records)) for (const r of sess.records) {
+        if (!r || typeof r !== "object") continue;
+        if (r.confirmed === void 0) r.confirmed = false;
+        if (r.warmup === void 0) r.warmup = false;
+        if (r.rir === void 0) r.rir = null;
+        if (r.note === void 0) r.note = "";
+        if (r.failed === void 0) r.failed = false;
+      }
+    }
+    return s;
+  }
+  function migrateV1ToV2(s) {
+    var _a;
+    const stored = s.suggestions;
+    if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+      for (const [id, q] of Object.entries(stored)) {
+        if (!q || typeof q !== "object" || Array.isArray(q)) continue;
+        const normalized = normalizeSuggestion(q);
+        if (q.decision && DECISIONS.includes(q.decision)) normalized.decision = q.decision;
+        else normalized.decision = q.accepted === true ? "accepted" : "pending";
+        normalized.accepted = normalized.decision === "accepted";
+        if (typeof normalized.sourceSessionId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(normalized.sourceSessionId)) {
+          normalized.sourceSessionId = typeof q.sessionId === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(q.sessionId) ? q.sessionId : null;
+        }
+        if (!normalized.acceptedAt) normalized.acceptedAt = normalized.decision === "accepted" ? (_a = normalized.decidedAt) != null ? _a : null : null;
+        stored[id] = normalized;
+      }
     }
     s.version = 2;
+    return s;
+  }
+  const MIGRATIONS = { 1: migrateV1ToV2 };
+  function migrate(s, now = Date.now()) {
+    if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("Invalid backup: workspace must be a JSON object");
+    if (!Number.isInteger(s.version) || s.version < SCHEMA_MIN_VERSION || s.version > SCHEMA_CURRENT_VERSION) {
+      const err = new Error("Invalid backup: unsupported version");
+      err.code = "UNSUPPORTED_VERSION";
+      throw err;
+    }
+    const working = clone(s);
+    fillOptionalDefaults(working);
+    while (working.version < SCHEMA_CURRENT_VERSION) {
+      const step = MIGRATIONS[working.version];
+      if (!step) throw new Error("Invalid backup: missing migration step from version " + working.version);
+      const prevVersion = working.version;
+      step(working, now);
+      if (working.version <= prevVersion) throw new Error("Invalid backup: migration did not advance from version " + prevVersion);
+    }
+    validate(working);
+    for (const k of Object.keys(s)) {
+      if (!Object.prototype.hasOwnProperty.call(working, k)) delete s[k];
+    }
+    Object.assign(s, working);
     return s;
   }
   function validate(s) {
     const fail = (msg) => {
       throw new Error("Invalid backup: " + msg);
     };
-    if (!s || s.version !== 1 && s.version !== 2) fail("unsupported version");
+    if (!s || typeof s !== "object" || Array.isArray(s) || s.version !== 1 && s.version !== 2) fail("unsupported version");
     if (!Array.isArray(s.exercises) || s.exercises.length < 1 || s.exercises.length > 1e3) fail("exercise list");
     const ids = /* @__PURE__ */ new Set();
     const finite = (n, lo, hi) => typeof n === "number" && Number.isFinite(n) && n >= lo && n <= hi;
     for (const e of s.exercises) {
-      if (typeof e.id !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(e.id) || ["__proto__", "constructor", "prototype"].includes(e.id) || ids.has(e.id)) fail("exercise IDs");
+      if (!e || typeof e !== "object" || typeof e.id !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(e.id) || ["__proto__", "constructor", "prototype"].includes(e.id) || ids.has(e.id)) fail("exercise IDs");
       ids.add(e.id);
-      if (typeof e.name !== "string" || !e.name.trim() || e.name.length > 200 || typeof e.muscle !== "string" || !e.muscle.trim() || e.muscle.length > 80 || typeof e.note !== "string" || e.note.length > 2e3 || !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(e.block) || !Number.isFinite(e.order) || !["weighted", "bodyweight", "timed"].includes(e.type) || !Object.keys(GROUPS).includes(e.group) || !["barbell", "dumbbell", "cable", "machine", "bodyweight"].includes(e.equipment)) fail("exercise fields");
-      if (!Number.isInteger(e.sets) || !Number.isInteger(e.min) || !Number.isInteger(e.max) || !finite(e.sets, 1, 20) || !finite(e.min, 1, 3600) || !finite(e.max, e.min, 3600) || !finite(e.increment, 0.01, 100) || !finite(e.priority, 1, 3)) fail("ranges");
-      if (e.rest !== null && !finite(e.rest, 0, 1800)) fail("rest");
+      if (typeof e.name !== "string" || !e.name.trim() || e.name.length > 200 || typeof e.muscle !== "string" || !e.muscle.trim() || e.muscle.length > 80 || e.note !== void 0 && (typeof e.note !== "string" || e.note.length > 2e3) || !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(e.block) || !Number.isFinite(e.order) || !["weighted", "bodyweight", "timed"].includes(e.type) || !Object.keys(GROUPS).includes(e.group) || !["barbell", "dumbbell", "cable", "machine", "bodyweight"].includes(e.equipment)) fail("exercise fields");
+      if (!Number.isInteger(e.sets) || !Number.isInteger(e.min) || !Number.isInteger(e.max) || !finite(e.sets, 1, 20) || !finite(e.min, 1, 3600) || !finite(e.max, e.min, 3600) || !finite(e.increment, 0.01, 100) || e.priority !== void 0 && !finite(e.priority, 1, 3)) fail("ranges");
+      if (e.rest !== null && e.rest !== void 0 && !finite(e.rest, 0, 1800)) fail("rest");
       if (e.equipmentTag !== void 0 && (typeof e.equipmentTag !== "string" || e.equipmentTag.length > 120)) fail("equipment tag");
-      if (!Array.isArray(e.substitutes) || e.substitutes.some((x) => typeof x !== "string")) fail("substitutes");
+      if (e.substitutes !== void 0 && (!Array.isArray(e.substitutes) || e.substitutes.some((x) => typeof x !== "string"))) fail("substitutes");
     }
-    for (const e of s.exercises) if (e.substitutes.some((id) => !ids.has(id) || id === e.id)) fail("unknown substitute");
-    if (!s.settings || !s.targets || Array.isArray(s.targets) || !s.pairOverrides || Array.isArray(s.pairOverrides) || !s.suggestions || Array.isArray(s.suggestions) || !Array.isArray(s.sessions) || s.sessions.length > 1e4 || !Array.isArray(s.bodyweights)) fail("missing data");
+    for (const e of s.exercises) if ((e.substitutes || []).some((id) => !ids.has(id) || id === e.id)) fail("unknown substitute");
+    if (!s.settings || typeof s.settings !== "object" || Array.isArray(s.settings) || !s.targets || typeof s.targets !== "object" || Array.isArray(s.targets) || s.pairOverrides !== void 0 && (!s.pairOverrides || typeof s.pairOverrides !== "object" || Array.isArray(s.pairOverrides)) || s.suggestions !== void 0 && (!s.suggestions || typeof s.suggestions !== "object" || Array.isArray(s.suggestions)) || s.sessions !== void 0 && (!Array.isArray(s.sessions) || s.sessions.length > 1e4) || s.bodyweights !== void 0 && !Array.isArray(s.bodyweights)) fail("missing data");
     for (const id of ids) {
       const t = s.targets[id];
-      if (!t || t.weight !== null && !finite(t.weight, 0, 1e3) || !Number.isInteger(t.reps) || !finite(t.reps, 1, 3600)) fail("targets");
+      if (!t || typeof t !== "object" || Array.isArray(t) || t.weight !== null && !finite(t.weight, 0, 1e3) || !Number.isInteger(t.reps) || !finite(t.reps, 1, 3600)) fail("targets");
       if (t.manual !== void 0 && typeof t.manual !== "boolean") fail("targets");
-      if (t.overriddenAt !== void 0 && !finite(t.overriddenAt, 0, 1e14)) fail("targets");
+      if (t.overriddenAt !== void 0 && t.overriddenAt !== null && !finite(t.overriddenAt, 0, 1e14)) fail("targets");
     }
-    for (const [k, v] of Object.entries(s.pairOverrides)) {
+    for (const [k, v] of Object.entries(s.pairOverrides || {})) {
       const pair = k.split("|");
       if (pair.length !== 2 || pair.some((id) => !ids.has(id)) || typeof v !== "boolean") fail("pairing override");
     }
-    for (const [id, q] of Object.entries(s.suggestions)) {
-      if (!ids.has(id) || !q || q.exerciseId !== id || !["hold", "raise", "reps", "time", "deload", "variation"].includes(q.kind) || !finite(q.weight, 0, 1e3) || !finite(q.reps, 1, 3600) || typeof q.reason !== "string" || typeof q.accepted !== "boolean") fail("progression suggestion");
+    for (const [id, q] of Object.entries(s.suggestions || {})) {
+      if (!ids.has(id) || !q || typeof q !== "object" || q.exerciseId !== id || !["hold", "raise", "reps", "time", "deload", "variation"].includes(q.kind) || !finite(q.weight, 0, 1e3) || !finite(q.reps, 1, 3600) || typeof q.reason !== "string" || typeof q.accepted !== "boolean") fail("progression suggestion");
       if (s.version === 2) {
         if (!DECISIONS.includes(q.decision)) fail("progression decision");
         if (q.accepted !== (q.decision === "accepted")) fail("progression decision flag");
@@ -917,22 +1047,24 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       }
     }
     const cfg = s.settings;
-    for (const f of ["keepAwake", "sound", "vibrate", "warmups", "triples", "effort"]) if (typeof cfg[f] !== "boolean") fail("training preferences");
+    for (const f of ["keepAwake", "sound", "vibrate", "warmups", "triples", "effort"]) if (cfg[f] !== void 0 && typeof cfg[f] !== "boolean") fail("training preferences");
     for (const field of ["dumbbells", "cables", "machines", "addedLoads"]) if (!Array.isArray(cfg[field]) || !cfg[field].length || cfg[field].length > 1e3 || cfg[field].some((x) => !finite(x, 0, 1e3))) fail("equipment weights");
-    if (!Array.isArray(cfg.plates) || cfg.plates.length > 20 || cfg.plates.some((p) => !finite(p.weight, 0.1, 100) || !Number.isInteger(p.pairs) || p.pairs < 0 || p.pairs > 12) || !finite(cfg.barWeight, 0, 100)) fail("plates");
-    for (const f of ["rest", "transition", "warmupRest"]) if (!finite(cfg[f], 0, 1800)) fail("timer settings");
-    if (!finite(cfg.safeJump, 0, 100) || !finite(cfg.stallSessions, 2, 20) || !Array.isArray(cfg.selectedBlocks) || cfg.selectedBlocks.some((id) => !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(id)) || cfg.budget !== null && !finite(cfg.budget, 5, 240) || !cfg.reminders || !Array.isArray(cfg.reminders.days) || cfg.reminders.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.reminders.time)) fail("settings");
-    for (const b of s.bodyweights) if (!finite(b.weight, 1, 500) || !/^\d{4}-\d{2}-\d{2}$/.test(b.date) || !Number.isFinite((/* @__PURE__ */ new Date(b.date + "T12:00:00")).getTime())) fail("bodyweight log");
-    for (const sess of [...s.sessions, ...s.session ? [s.session] : []]) {
-      if (!sess || typeof sess.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(sess.id) || !Array.isArray(sess.blocks) || sess.blocks.some((id) => !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(id)) || !finite(sess.startedAt, 0, 1e14) || !Array.isArray(sess.entries) || !Array.isArray(sess.records) || !Array.isArray(sess.queue)) fail("session");
+    if (!Array.isArray(cfg.plates) || cfg.plates.length > 20 || cfg.plates.some((p) => !p || !finite(p.weight, 0.1, 100) || !Number.isInteger(p.pairs) || p.pairs < 0 || p.pairs > 12) || !finite(cfg.barWeight, 0, 100)) fail("plates");
+    for (const f of ["rest", "transition", "warmupRest"]) if (cfg[f] !== void 0 && !finite(cfg[f], 0, 1800)) fail("timer settings");
+    if (cfg.safeJump !== void 0 && !finite(cfg.safeJump, 0, 100) || cfg.stallSessions !== void 0 && !finite(cfg.stallSessions, 2, 20) || cfg.selectedBlocks !== void 0 && (!Array.isArray(cfg.selectedBlocks) || cfg.selectedBlocks.some((id) => !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(id))) || cfg.budget !== null && cfg.budget !== void 0 && !finite(cfg.budget, 5, 240) || cfg.reminders !== void 0 && (!cfg.reminders || !Array.isArray(cfg.reminders.days) || cfg.reminders.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.reminders.time))) fail("settings");
+    for (const b of s.bodyweights || []) if (!b || !finite(b.weight, 1, 500) || !/^\d{4}-\d{2}-\d{2}$/.test(b.date) || !Number.isFinite((/* @__PURE__ */ new Date(b.date + "T12:00:00")).getTime())) fail("bodyweight log");
+    for (const sess of [...s.sessions || [], ...s.session ? [s.session] : []]) {
+      const isActive = sess === s.session;
+      const queue = sess && sess.queue === void 0 && !isActive ? [] : sess && sess.queue;
+      if (!sess || typeof sess !== "object" || typeof sess.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(sess.id) || !Array.isArray(sess.blocks) || sess.blocks.some((id) => !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(id)) || !finite(sess.startedAt, 0, 1e14) || !Array.isArray(sess.entries) || !Array.isArray(sess.records) || !Array.isArray(queue)) fail("session");
       for (const en of sess.entries) {
-        if (!ids.has(en.exerciseId) || !ids.has(en.sourceId) || !Number.isInteger(en.sets) || !finite(en.sets, 1, 20) || typeof en.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(en.id) || typeof en.skipped !== "boolean" || !finite(en.targetWeight, 0, 1e3) || !finite(en.targetReps, 1, 3600)) fail("session exercise");
+        if (!en || !ids.has(en.exerciseId) || !ids.has(en.sourceId) || !Number.isInteger(en.sets) || !finite(en.sets, 1, 20) || typeof en.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(en.id) || typeof en.skipped !== "boolean" || !finite(en.targetWeight, 0, 1e3) || !finite(en.targetReps, 1, 3600)) fail("session exercise");
         if (en.manualTarget !== void 0 && typeof en.manualTarget !== "boolean") fail("session exercise");
       }
-      for (const r of [...sess.records, ...sess.queue]) if (!ids.has(r.exerciseId) || !finite(r.weight, 0, 1e3) || !finite(r.reps, 0, 3600) || typeof r.entryId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(r.entryId) || !sess.entries.some((en) => en.id === r.entryId)) fail("set data");
-      for (const r of sess.records) if (typeof r.confirmed !== "boolean" || typeof r.warmup !== "boolean" || r.rir !== null && (!Number.isInteger(r.rir) || r.rir < 0 || r.rir > 3) || typeof r.note !== "string") fail("logged set");
-      if (sess === s.session && sess.records.some((r) => !r.task || typeof r.task.exerciseId !== "string")) fail("active set undo data");
-      if (sess.pendingLogId !== null && !sess.records.some((r) => r.id === sess.pendingLogId)) fail("pending log");
+      for (const r of [...sess.records, ...queue]) if (!r || !ids.has(r.exerciseId) || !finite(r.weight, 0, 1e3) || !finite(r.reps, 0, 3600) || typeof r.entryId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(r.entryId) || !sess.entries.some((en) => en.id === r.entryId)) fail("set data");
+      for (const r of sess.records) if (typeof r.confirmed !== "boolean" || typeof r.warmup !== "boolean" || r.rir !== null && r.rir !== void 0 && (!Number.isInteger(r.rir) || r.rir < 0 || r.rir > 3) || r.note !== void 0 && typeof r.note !== "string") fail("logged set");
+      if (isActive && sess.records.some((r) => !r.task || typeof r.task.exerciseId !== "string")) fail("active set undo data");
+      if (sess.pendingLogId !== null && sess.pendingLogId !== void 0 && !sess.records.some((r) => r.id === sess.pendingLogId)) fail("pending log");
       if (sess.timer && (!finite(sess.timer.deadline, 0, 1e14) || !finite(sess.timer.total, 0, 86400))) fail("active timer");
       if (sess.workTimer) {
         const w = sess.workTimer;
@@ -943,9 +1075,318 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     return true;
   }
+  function validTargetRecord(t) {
+    const finite = (n, lo, hi) => typeof n === "number" && Number.isFinite(n) && n >= lo && n <= hi;
+    if (!t || typeof t !== "object" || Array.isArray(t)) return false;
+    if (t.weight !== null && t.weight !== void 0 && !finite(t.weight, 0, 1e3)) return false;
+    if (!Number.isInteger(t.reps) || !finite(t.reps, 1, 3600)) return false;
+    if (t.manual !== void 0 && typeof t.manual !== "boolean") return false;
+    if (t.overriddenAt !== void 0 && t.overriddenAt !== null && !finite(t.overriddenAt, 0, 1e14)) return false;
+    return true;
+  }
+  function validExerciseRecord(e) {
+    const finite = (n, lo, hi) => typeof n === "number" && Number.isFinite(n) && n >= lo && n <= hi;
+    if (!e || typeof e !== "object" || Array.isArray(e)) return false;
+    if (typeof e.id !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(e.id) || ["__proto__", "constructor", "prototype"].includes(e.id)) return false;
+    if (typeof e.name !== "string" || !e.name.trim() || e.name.length > 200 || typeof e.muscle !== "string" || !e.muscle.trim() || e.muscle.length > 80) return false;
+    if (e.note !== void 0 && (typeof e.note !== "string" || e.note.length > 2e3)) return false;
+    if (!["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(e.block) || !Number.isFinite(e.order) || !["weighted", "bodyweight", "timed"].includes(e.type) || !Object.keys(GROUPS).includes(e.group) || !["barbell", "dumbbell", "cable", "machine", "bodyweight"].includes(e.equipment)) return false;
+    if (!Number.isInteger(e.sets) || !Number.isInteger(e.min) || !Number.isInteger(e.max) || !finite(e.sets, 1, 20) || !finite(e.min, 1, 3600) || !finite(e.max, e.min, 3600) || !finite(e.increment, 0.01, 100) || e.priority !== void 0 && !finite(e.priority, 1, 3)) return false;
+    if (e.rest !== null && e.rest !== void 0 && !finite(e.rest, 0, 1800)) return false;
+    if (e.equipmentTag !== void 0 && (typeof e.equipmentTag !== "string" || e.equipmentTag.length > 120)) return false;
+    return true;
+  }
+  function validSessionRecord(sess, ids, isActive = false) {
+    const finite = (n, lo, hi) => typeof n === "number" && Number.isFinite(n) && n >= lo && n <= hi;
+    if (!sess || typeof sess !== "object" || Array.isArray(sess)) return false;
+    if (typeof sess.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(sess.id)) return false;
+    const blocks = sess.blocks === void 0 ? [] : sess.blocks;
+    const queue = sess.queue === void 0 && !isActive ? [] : sess.queue;
+    if (!Array.isArray(blocks) || blocks.some((id) => !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(id))) return false;
+    if (!finite(sess.startedAt, 0, 1e14) || !Array.isArray(sess.entries) || !Array.isArray(sess.records) || !Array.isArray(queue)) return false;
+    for (const en of sess.entries) {
+      if (!en || typeof en !== "object" || !ids.has(en.exerciseId) || !ids.has(en.sourceId) || !Number.isInteger(en.sets) || !finite(en.sets, 1, 20) || typeof en.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(en.id) || en.skipped !== void 0 && typeof en.skipped !== "boolean" || !finite(en.targetWeight, 0, 1e3) || !finite(en.targetReps, 1, 3600)) return false;
+      if (en.manualTarget !== void 0 && typeof en.manualTarget !== "boolean") return false;
+    }
+    for (const r of [...sess.records, ...queue]) {
+      if (!r || typeof r !== "object" || !ids.has(r.exerciseId) || !finite(r.weight, 0, 1e3) || !finite(r.reps, 0, 3600) || typeof r.entryId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(r.entryId) || !sess.entries.some((en) => en.id === r.entryId)) return false;
+    }
+    for (const r of sess.records) {
+      if (r.confirmed !== void 0 && typeof r.confirmed !== "boolean" || r.warmup !== void 0 && typeof r.warmup !== "boolean" || r.rir !== null && r.rir !== void 0 && (!Number.isInteger(r.rir) || r.rir < 0 || r.rir > 3) || r.note !== void 0 && typeof r.note !== "string" || r.early !== void 0 && typeof r.early !== "boolean") return false;
+    }
+    if (isActive && sess.records.some((r) => !r.task || typeof r.task.exerciseId !== "string")) return false;
+    if (sess.pendingLogId !== null && sess.pendingLogId !== void 0 && !sess.records.some((r) => r.id === sess.pendingLogId)) return false;
+    if (sess.timer && (!finite(sess.timer.deadline, 0, 1e14) || !finite(sess.timer.total, 0, 86400))) return false;
+    if (sess.workTimer) {
+      const w = sess.workTimer;
+      if (typeof w.taskId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(w.taskId) || typeof w.entryId !== "string" || !finite(w.deadline, 0, 1e14) || !finite(w.total, 1, 3600) || !finite(w.startedAt, 0, 1e14)) return false;
+      if (sess.timer) return false;
+    }
+    return true;
+  }
+  function inspectWorkspace(raw) {
+    if (typeof raw !== "string") {
+      return { ok: false, category: "corrupt-json", error: "Workspace data is not a JSON string.", issues: [], canSalvage: false };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      return { ok: false, category: "corrupt-json", error: "Corrupt JSON: " + e.message, issues: [], canSalvage: false };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, category: "invalid-document", error: "Invalid backup: workspace must be a JSON object", issues: [], canSalvage: false };
+    }
+    if (parsed.storageError === true) {
+      return { ok: false, category: "storage-read-error", error: "SQLite storage read error" + (parsed.nativeError ? ": " + parsed.nativeError : "."), issues: [], canSalvage: false };
+    }
+    if (!Number.isInteger(parsed.version) || parsed.version < SCHEMA_MIN_VERSION || parsed.version > SCHEMA_CURRENT_VERSION) {
+      const newer = Number.isInteger(parsed.version) && parsed.version > SCHEMA_CURRENT_VERSION;
+      return {
+        ok: false,
+        category: "unsupported-version",
+        version: parsed.version,
+        newerVersion: newer,
+        error: newer ? "Invalid backup: unsupported version (saved by newer Forge schema v" + parsed.version + "; this build supports v" + SCHEMA_MIN_VERSION + "–v" + SCHEMA_CURRENT_VERSION + ")" : "Invalid backup: unsupported version",
+        issues: [],
+        canSalvage: false
+      };
+    }
+    try {
+      const candidate = clone(parsed);
+      const fromVersion = candidate.version;
+      migrate(candidate);
+      return {
+        ok: true,
+        category: fromVersion < SCHEMA_CURRENT_VERSION ? "migrated" : "valid",
+        migratedFrom: fromVersion < SCHEMA_CURRENT_VERSION ? fromVersion : null,
+        state: candidate,
+        error: null,
+        issues: [],
+        canSalvage: false
+      };
+    } catch (err) {
+      if (!Array.isArray(parsed.exercises) || parsed.exercises.length === 0) {
+        return { ok: false, category: "invalid-document", error: err.message, issues: [], canSalvage: false };
+      }
+      const report = buildSalvagePlan(parsed);
+      return {
+        ok: false,
+        category: "invalid-records",
+        error: err.message,
+        issues: report.issues,
+        salvageSummary: report.summary,
+        canSalvage: report.recoverable
+      };
+    }
+  }
+  function loadWorkspace(raw) {
+    return inspectWorkspace(raw);
+  }
+  function buildSalvagePlan(parsed) {
+    const issues = [];
+    const exercises = [];
+    const ids = /* @__PURE__ */ new Set();
+    if (Array.isArray(parsed.exercises)) {
+      for (let i = 0; i < parsed.exercises.length; i++) {
+        const e = parsed.exercises[i];
+        if (validExerciseRecord(e) && !ids.has(e.id)) {
+          const copy = clone(e);
+          exercises.push(copy);
+          ids.add(copy.id);
+        } else {
+          issues.push({ section: "exercises", id: e && typeof e.id === "string" ? e.id : "index-" + i, reason: "Invalid exercise definition" });
+        }
+      }
+    }
+    if (!exercises.length) {
+      return { recoverable: false, issues, summary: null, state: null };
+    }
+    for (const e of exercises) {
+      if (!Array.isArray(e.substitutes)) {
+        if (e.substitutes !== void 0) issues.push({ section: "substitutes", id: e.id, reason: "Malformed substitutes list" });
+        e.substitutes = [];
+      } else {
+        const validSubs = e.substitutes.filter((subId) => typeof subId === "string" && ids.has(subId) && subId !== e.id);
+        if (validSubs.length !== e.substitutes.length) {
+          issues.push({ section: "substitutes", id: e.id, reason: "Removed unknown substitute reference" });
+        }
+        e.substitutes = validSubs;
+      }
+    }
+    const targets = {};
+    let validManualTargets = 0, validConfiguredTargets = 0;
+    const rawTargets = parsed.targets && typeof parsed.targets === "object" && !Array.isArray(parsed.targets) ? parsed.targets : {};
+    if (parsed.targets !== void 0 && (!parsed.targets || typeof parsed.targets !== "object" || Array.isArray(parsed.targets))) {
+      issues.push({ section: "targets", id: "root", reason: "Malformed targets container" });
+    }
+    for (const e of exercises) {
+      if (Object.prototype.hasOwnProperty.call(rawTargets, e.id)) {
+        const t = rawTargets[e.id];
+        if (validTargetRecord(t)) {
+          const tc = clone(t);
+          if (tc.weight === void 0) tc.weight = e.equipment === "bodyweight" && tc.manual !== true ? 0 : null;
+          targets[e.id] = tc;
+          if (tc.manual === true) validManualTargets++;
+          else if (tc.weight !== null && (e.equipment !== "bodyweight" || tc.weight !== 0 || tc.reps !== e.min)) validConfiguredTargets++;
+        } else {
+          issues.push({ section: "targets", id: e.id, reason: "Invalid target record" });
+          targets[e.id] = { weight: e.equipment === "bodyweight" ? 0 : null, reps: e.min };
+        }
+      } else {
+        targets[e.id] = { weight: e.equipment === "bodyweight" ? 0 : null, reps: e.min };
+      }
+    }
+    const defs = DEFAULT_SETTINGS();
+    const rawCfg = parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings) ? clone(parsed.settings) : {};
+    const finite = (n, lo, hi) => typeof n === "number" && Number.isFinite(n) && n >= lo && n <= hi;
+    for (const f of ["keepAwake", "sound", "vibrate", "warmups", "triples", "effort"]) {
+      if (typeof rawCfg[f] !== "boolean") {
+        if (rawCfg[f] !== void 0) issues.push({ section: "settings", id: f, reason: "Invalid boolean preference" });
+        rawCfg[f] = defs[f];
+      }
+    }
+    for (const field of ["dumbbells", "cables", "machines", "addedLoads"]) {
+      if (!Array.isArray(rawCfg[field]) || !rawCfg[field].length || rawCfg[field].length > 1e3 || rawCfg[field].some((x) => !finite(x, 0, 1e3))) {
+        if (rawCfg[field] !== void 0) issues.push({ section: "settings", id: field, reason: "Invalid equipment load list" });
+        rawCfg[field] = defs[field];
+      }
+    }
+    if (!Array.isArray(rawCfg.plates) || rawCfg.plates.length > 20 || rawCfg.plates.some((p) => !p || !finite(p.weight, 0.1, 100) || !Number.isInteger(p.pairs) || p.pairs < 0 || p.pairs > 12)) {
+      if (rawCfg.plates !== void 0) issues.push({ section: "settings", id: "plates", reason: "Invalid plate configuration" });
+      rawCfg.plates = defs.plates;
+    }
+    if (!finite(rawCfg.barWeight, 0, 100)) {
+      if (rawCfg.barWeight !== void 0) issues.push({ section: "settings", id: "barWeight", reason: "Invalid bar weight" });
+      rawCfg.barWeight = defs.barWeight;
+    }
+    for (const f of ["rest", "transition", "warmupRest"]) {
+      if (!finite(rawCfg[f], 0, 1800)) {
+        if (rawCfg[f] !== void 0) issues.push({ section: "settings", id: f, reason: "Invalid timer setting" });
+        rawCfg[f] = defs[f];
+      }
+    }
+    if (!finite(rawCfg.safeJump, 0, 100)) {
+      if (rawCfg.safeJump !== void 0) issues.push({ section: "settings", id: "safeJump", reason: "Invalid safeJump" });
+      rawCfg.safeJump = defs.safeJump;
+    }
+    if (!finite(rawCfg.stallSessions, 2, 20)) {
+      if (rawCfg.stallSessions !== void 0) issues.push({ section: "settings", id: "stallSessions", reason: "Invalid stallSessions" });
+      rawCfg.stallSessions = defs.stallSessions;
+    }
+    if (!Array.isArray(rawCfg.selectedBlocks) || rawCfg.selectedBlocks.some((id) => !["chest", "back", "legs", "abs", "shoulders", "forearms"].includes(id))) {
+      if (rawCfg.selectedBlocks !== void 0) issues.push({ section: "settings", id: "selectedBlocks", reason: "Invalid selectedBlocks" });
+      rawCfg.selectedBlocks = defs.selectedBlocks;
+    }
+    if (rawCfg.budget !== null && rawCfg.budget !== void 0 && !finite(rawCfg.budget, 5, 240)) {
+      issues.push({ section: "settings", id: "budget", reason: "Invalid budget" });
+      rawCfg.budget = null;
+    } else if (rawCfg.budget === void 0) {
+      rawCfg.budget = null;
+    }
+    if (!rawCfg.reminders || !Array.isArray(rawCfg.reminders.days) || rawCfg.reminders.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(rawCfg.reminders.time)) {
+      if (rawCfg.reminders !== void 0) issues.push({ section: "settings", id: "reminders", reason: "Invalid reminders" });
+      rawCfg.reminders = defs.reminders;
+    }
+    const pairOverrides = {};
+    if (parsed.pairOverrides && typeof parsed.pairOverrides === "object" && !Array.isArray(parsed.pairOverrides)) {
+      for (const [k, v] of Object.entries(parsed.pairOverrides)) {
+        const pair = k.split("|");
+        if (pair.length === 2 && pair.every((id) => ids.has(id)) && typeof v === "boolean") pairOverrides[k] = v;
+        else issues.push({ section: "pairOverrides", id: k, reason: "Invalid pairing override" });
+      }
+    }
+    const bodyweights = [];
+    if (Array.isArray(parsed.bodyweights)) {
+      for (let i = 0; i < parsed.bodyweights.length; i++) {
+        const b = parsed.bodyweights[i];
+        if (b && finite(b.weight, 1, 500) && /^\d{4}-\d{2}-\d{2}$/.test(b.date) && Number.isFinite((/* @__PURE__ */ new Date(b.date + "T12:00:00")).getTime())) bodyweights.push(clone(b));
+        else issues.push({ section: "bodyweights", id: "index-" + i, reason: "Invalid bodyweight entry" });
+      }
+    }
+    const sessions = [];
+    if (Array.isArray(parsed.sessions)) {
+      for (let i = 0; i < parsed.sessions.length; i++) {
+        const sess = parsed.sessions[i];
+        if (validSessionRecord(sess, ids, false)) sessions.push(clone(sess));
+        else issues.push({ section: "sessions", id: sess && typeof sess.id === "string" ? sess.id : "index-" + i, reason: "Invalid historical session" });
+      }
+    }
+    let activeSession = null;
+    if (parsed.session !== null && parsed.session !== void 0) {
+      if (validSessionRecord(parsed.session, ids, true)) activeSession = clone(parsed.session);
+      else issues.push({ section: "session", id: "active", reason: "Invalid active session state" });
+    }
+    const suggestions = {};
+    if (parsed.suggestions && typeof parsed.suggestions === "object" && !Array.isArray(parsed.suggestions)) {
+      for (const [id, q] of Object.entries(parsed.suggestions)) {
+        if (ids.has(id) && q && typeof q === "object" && !Array.isArray(q) && q.exerciseId === id && ["hold", "raise", "reps", "time", "deload", "variation"].includes(q.kind) && finite(q.weight, 0, 1e3) && finite(q.reps, 1, 3600) && typeof q.reason === "string" && (typeof q.accepted === "boolean" || DECISIONS.includes(q.decision))) {
+          const qc = clone(q);
+          const dec = DECISIONS.includes(qc.decision) ? qc.decision : qc.accepted === true ? "accepted" : "pending";
+          qc.decision = dec;
+          qc.accepted = dec === "accepted";
+          if (qc.sourceSessionId !== null && qc.sourceSessionId !== void 0 && (typeof qc.sourceSessionId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(qc.sourceSessionId))) {
+            qc.sourceSessionId = typeof qc.sessionId === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(qc.sessionId) ? qc.sessionId : null;
+          }
+          for (const f of ["createdAt", "decidedAt", "deferredAt", "rejectedAt", "manualOverrideAt"]) {
+            if (qc[f] !== null && qc[f] !== void 0 && !finite(qc[f], 0, 1e14)) delete qc[f];
+          }
+          if (qc.signature !== void 0 && typeof qc.signature !== "string") delete qc.signature;
+          suggestions[id] = qc;
+        } else {
+          issues.push({ section: "suggestions", id, reason: "Invalid progression suggestion" });
+        }
+      }
+    }
+    const base = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!["version", "exercises", "targets", "settings", "pairOverrides", "bodyweights", "sessions", "session", "suggestions"].includes(k)) {
+        base[k] = clone(v);
+      }
+    }
+    const salvaged = __spreadProps(__spreadValues({}, base), {
+      version: parsed.version === 1 ? 1 : 2,
+      createdAt: finite(parsed.createdAt, 0, 1e14) ? parsed.createdAt : Date.now(),
+      updatedAt: Date.now(),
+      exercises,
+      targets,
+      suggestions,
+      sessions,
+      session: activeSession,
+      bodyweights,
+      pairOverrides,
+      settings: rawCfg
+    });
+    try {
+      migrate(salvaged);
+      validate(salvaged);
+      return {
+        recoverable: true,
+        issues,
+        summary: {
+          exercises: exercises.length,
+          manualTargets: validManualTargets,
+          configuredTargets: validConfiguredTargets,
+          sessions: sessions.length,
+          quarantinedRecordCount: issues.length
+        },
+        state: salvaged
+      };
+    } catch (e) {
+      return { recoverable: false, issues, summary: null, state: null };
+    }
+  }
+  function salvageWorkspace(raw) {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : clone(raw);
+    const plan2 = buildSalvagePlan(parsed);
+    if (!plan2.recoverable || !plan2.state) throw new Error("Workspace could not be safely salvaged.");
+    return plan2;
+  }
   const api = {
     GROUPS,
     LIMITS,
+    SCHEMA_MIN_VERSION,
+    SCHEMA_CURRENT_VERSION,
     clone,
     uid,
     ex,
@@ -984,6 +1425,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     streak,
     validate,
     migrate,
+    inspectWorkspace,
+    loadWorkspace,
+    salvageWorkspace,
     DECISIONS,
     suggestionSignature,
     outstanding,
@@ -1003,37 +1447,115 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 (function(root) {
   "use strict";
   const native = typeof root.Native !== "undefined";
-  const store = { native, error: null, state: null };
-  const CURRENT = "forge.workout.v1", PREVIOUS = "forge.workout.v1.previous";
+  const store = { native, error: null, locked: false, diagnosis: null, rawUnreadable: null, migratedFrom: null, state: null };
+  const CURRENT = "forge.workout.v1", PREVIOUS = "forge.workout.v1.previous", QUARANTINE = "forge.workout.v1.quarantine";
+  const fingerprint = (s) => s ? JSON.stringify(__spreadProps(__spreadValues({}, s), { updatedAt: 0 })) : null;
+  let lastPersistedFingerprint = null;
   try {
     const raw = native ? root.Native.loadState() : localStorage.getItem(CURRENT);
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.version === 1) root.ForgeEngine.migrate(parsed);
-      root.ForgeEngine.validate(parsed);
-      store.state = parsed;
+      const report = root.ForgeEngine.loadWorkspace(raw);
+      if (report.ok) {
+        store.state = report.state;
+        store.migratedFrom = report.migratedFrom || null;
+        if (!store.migratedFrom) lastPersistedFingerprint = fingerprint(store.state);
+      } else {
+        store.error = report.error || "Workspace could not be loaded.";
+        store.diagnosis = report;
+        store.rawUnreadable = raw;
+        store.locked = true;
+        if (native && typeof root.Native.setWriteLock === "function") {
+          try {
+            root.Native.setWriteLock(true);
+          } catch (e) {
+          }
+        }
+      }
     }
   } catch (e) {
     store.error = e.message;
+    store.locked = true;
+    if (native && typeof root.Native.setWriteLock === "function") {
+      try {
+        root.Native.setWriteLock(true);
+      } catch (err) {
+      }
+    }
   }
   if (!store.state) store.state = root.ForgeSeed.createState();
   const keepPrevious = (raw) => {
     if (raw === null || raw === void 0 || raw === "") return;
+    localStorage.setItem(PREVIOUS, raw);
+    localStorage.setItem(PREVIOUS + ".modified", String(Date.now()));
+  };
+  const archiveQuarantineLocal = (raw, reason) => {
+    if (raw === null || raw === void 0 || raw === "") return true;
+    let list = [];
     try {
-      localStorage.setItem(PREVIOUS, raw);
-      localStorage.setItem(PREVIOUS + ".modified", String(Date.now()));
+      const existing = JSON.parse(localStorage.getItem(QUARANTINE) || "[]");
+      if (Array.isArray(existing)) list = existing;
     } catch (e) {
+      list = [];
+    }
+    const entry = { raw, reason: String(reason || "unreadable-workspace"), quarantinedAt: Date.now() };
+    list.unshift(entry);
+    if (list.length > 10) list = list.slice(0, 10);
+    const serialized = JSON.stringify(list);
+    localStorage.setItem(QUARANTINE, serialized);
+    const verify = localStorage.getItem(QUARANTINE);
+    if (verify !== serialized) throw new Error("Could not persist quarantine archive.");
+    return true;
+  };
+  store.quarantine = function() {
+    if (native && typeof root.Native.quarantineState === "function") {
+      try {
+        const info = JSON.parse(root.Native.quarantineState() || "{}");
+        return { available: !!info.available, quarantinedAt: Number(info.quarantinedAt) || null, reason: info.reason || null, text: typeof info.state === "string" ? info.state : "" };
+      } catch (e) {
+        return { available: false, quarantinedAt: null, reason: null, text: "" };
+      }
+    }
+    try {
+      const list = JSON.parse(localStorage.getItem(QUARANTINE) || "[]");
+      if (!Array.isArray(list) || !list.length) return { available: false, quarantinedAt: null, reason: null, text: "" };
+      const latest = list[0];
+      return { available: typeof latest.raw === "string", quarantinedAt: Number(latest.quarantinedAt) || null, reason: latest.reason || null, text: latest.raw || "" };
+    } catch (e) {
+      return { available: false, quarantinedAt: null, reason: null, text: "" };
     }
   };
   store.save = function() {
+    if (store.locked) return false;
+    const nextFp = fingerprint(store.state);
+    if (lastPersistedFingerprint !== null && nextFp === lastPersistedFingerprint) return true;
     store.state.updatedAt = Date.now();
     const raw = JSON.stringify(store.state);
     if (native) {
       const result = root.Native.saveState(raw);
       if (result !== "ok") throw new Error(result || "SQLite save failed");
-    } else {
-      keepPrevious(localStorage.getItem(CURRENT));
+      lastPersistedFingerprint = nextFp;
+      return true;
+    }
+    const priorCurrent = localStorage.getItem(CURRENT);
+    const priorPrev = localStorage.getItem(PREVIOUS);
+    const priorPrevMod = localStorage.getItem(PREVIOUS + ".modified");
+    try {
+      keepPrevious(priorCurrent);
       localStorage.setItem(CURRENT, raw);
+      if (localStorage.getItem(CURRENT) !== raw) throw new Error("Browser storage write verification failed");
+      lastPersistedFingerprint = nextFp;
+      return true;
+    } catch (e) {
+      try {
+        if (priorCurrent === null) localStorage.removeItem(CURRENT);
+        else localStorage.setItem(CURRENT, priorCurrent);
+        if (priorPrev === null) localStorage.removeItem(PREVIOUS);
+        else localStorage.setItem(PREVIOUS, priorPrev);
+        if (priorPrevMod === null) localStorage.removeItem(PREVIOUS + ".modified");
+        else localStorage.setItem(PREVIOUS + ".modified", priorPrevMod);
+      } catch (rollbackErr) {
+      }
+      throw e;
     }
   };
   store.previous = function() {
@@ -1054,15 +1576,121 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   };
   store.restorePrevious = function(text) {
+    const parsed = JSON.parse(text);
+    root.ForgeEngine.migrate(parsed);
+    root.ForgeEngine.validate(parsed);
+    const canonical = JSON.stringify(parsed);
     if (native) {
-      const result = root.Native.restorePrevious(text);
+      const result = root.Native.restorePrevious(canonical);
       if (result !== "ok") throw new Error(result || "The recovery copy could not be restored.");
-      return true;
+      store.locked = false;
+      store.error = null;
+      store.diagnosis = null;
+      store.rawUnreadable = null;
+      lastPersistedFingerprint = fingerprint(parsed);
+      return parsed;
     }
-    const current = localStorage.getItem(CURRENT);
-    keepPrevious(current);
-    localStorage.setItem(CURRENT, text);
-    return true;
+    const priorCurrent = localStorage.getItem(CURRENT);
+    const priorPrev = localStorage.getItem(PREVIOUS);
+    const priorPrevMod = localStorage.getItem(PREVIOUS + ".modified");
+    try {
+      if (store.locked) {
+        archiveQuarantineLocal(store.rawUnreadable || priorCurrent, "before-restore-previous: " + (store.error || "locked"));
+      } else {
+        keepPrevious(priorCurrent);
+      }
+      localStorage.setItem(CURRENT, canonical);
+      const readBack = localStorage.getItem(CURRENT);
+      if (readBack !== canonical) throw new Error("Restored workspace read-back verification failed.");
+      const check = JSON.parse(readBack);
+      root.ForgeEngine.validate(check);
+      store.locked = false;
+      store.error = null;
+      store.diagnosis = null;
+      store.rawUnreadable = null;
+      lastPersistedFingerprint = fingerprint(parsed);
+      return parsed;
+    } catch (e) {
+      try {
+        if (priorCurrent === null) localStorage.removeItem(CURRENT);
+        else localStorage.setItem(CURRENT, priorCurrent);
+        if (priorPrev === null) localStorage.removeItem(PREVIOUS);
+        else localStorage.setItem(PREVIOUS, priorPrev);
+        if (priorPrevMod === null) localStorage.removeItem(PREVIOUS + ".modified");
+        else localStorage.setItem(PREVIOUS + ".modified", priorPrevMod);
+      } catch (rollbackErr) {
+      }
+      throw e;
+    }
+  };
+  store.replaceState = function(nextState, options = {}) {
+    const candidate = root.ForgeEngine.clone(nextState);
+    root.ForgeEngine.migrate(candidate);
+    root.ForgeEngine.validate(candidate);
+    candidate.updatedAt = Date.now();
+    const canonical = JSON.stringify(candidate);
+    const reason = options.reason || "replace-state";
+    if (native) {
+      if (store.locked) {
+        if (typeof root.Native.replaceLockedState === "function") {
+          const res = root.Native.replaceLockedState(canonical, reason);
+          if (res !== "ok") throw new Error(res || "Could not persist recovered workspace.");
+        } else {
+          if (typeof root.Native.quarantineCurrent === "function") {
+            const qRes = root.Native.quarantineCurrent(reason);
+            if (qRes !== "ok") throw new Error(qRes || "Could not quarantine unreadable workspace.");
+          }
+          if (typeof root.Native.setWriteLock === "function") root.Native.setWriteLock(false);
+          const res = root.Native.saveState(canonical);
+          if (res !== "ok") {
+            if (typeof root.Native.setWriteLock === "function") root.Native.setWriteLock(true);
+            throw new Error(res || "SQLite save failed");
+          }
+        }
+      } else {
+        const res = root.Native.saveState(canonical);
+        if (res !== "ok") throw new Error(res || "SQLite save failed");
+      }
+      store.state = candidate;
+      store.locked = false;
+      store.error = null;
+      store.diagnosis = null;
+      store.rawUnreadable = null;
+      lastPersistedFingerprint = fingerprint(candidate);
+      return candidate;
+    }
+    const priorCurrent = localStorage.getItem(CURRENT);
+    const priorPrev = localStorage.getItem(PREVIOUS);
+    const priorPrevMod = localStorage.getItem(PREVIOUS + ".modified");
+    try {
+      if (store.locked) {
+        archiveQuarantineLocal(store.rawUnreadable || priorCurrent, reason + ": " + (store.error || "locked"));
+      } else {
+        keepPrevious(priorCurrent);
+      }
+      localStorage.setItem(CURRENT, canonical);
+      const readBack = localStorage.getItem(CURRENT);
+      if (readBack !== canonical) throw new Error("Workspace persistence verification failed.");
+      root.ForgeEngine.validate(JSON.parse(readBack));
+      store.state = candidate;
+      store.locked = false;
+      store.error = null;
+      store.diagnosis = null;
+      store.rawUnreadable = null;
+      lastPersistedFingerprint = fingerprint(candidate);
+      return candidate;
+    } catch (e) {
+      try {
+        if (priorCurrent === null) localStorage.removeItem(CURRENT);
+        else localStorage.setItem(CURRENT, priorCurrent);
+        if (priorPrev === null) localStorage.removeItem(PREVIOUS);
+        else localStorage.setItem(PREVIOUS, priorPrev);
+        if (priorPrevMod === null) localStorage.removeItem(PREVIOUS + ".modified");
+        else localStorage.setItem(PREVIOUS + ".modified", priorPrevMod);
+      } catch (rollbackErr) {
+      }
+      throw e;
+    }
   };
   store.permissions = function() {
     if (!native) return { notifications: false, exact: false, native: false };
@@ -1171,12 +1799,15 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   };
   A.save = () => {
     var _a;
+    if (Store.locked) return false;
     try {
       Store.save();
       (_a = A.screenAwake) == null ? void 0 : _a.call(A);
+      return true;
     } catch (e) {
       A.toast("Could not save: " + e.message + ". Export a backup now.", 9e3);
       console.error(e);
+      return false;
     }
   };
   A.targetFlags = (t) => {
@@ -1209,7 +1840,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     const nav = navs.map(([id, ico, label]) => '<button class="nav-item '.concat(route === id ? "active" : "", '" data-action="nav" data-route="').concat(id, '">').concat(A.icon(ico), "<span>").concat(label, "</span>").concat(id === "session" && s.session ? '<span class="nav-dot"></span>' : "", "</button>")).join("");
     const bottom = navs.map(([id, ico, label]) => '<button class="'.concat(route === id ? "active" : "", '" data-action="nav" data-route="').concat(id, '" aria-label="').concat(label, '">').concat(A.icon(ico), "<span>").concat(id === "today" ? "Today" : id === "session" ? "Train" : id === "library" ? "Library" : label, "</span>").concat(id === "session" && s.session ? '<i class="nav-dot"></i>' : "", "</button>")).join("");
     const page = A.pages[route] ? A.pages[route]() : "";
-    document.getElementById("app").innerHTML = '<div class="shell"><aside class="sidebar"><div class="brand"><img src="assets/icon.svg" alt=""><span class="wordmark">FORGE</span><span class="version">01</span></div><div class="nav-caption">YOUR TRAINING</div><nav aria-label="Main navigation">'.concat(nav, '</nav><div class="sidebar-bottom"><div class="privacy-card">').concat(A.icon("shield"), '<h4>Your progress. Yours only.</h4><p>No accounts. No cloud. Just you,<br>getting a little stronger.</p></div><div class="profile"><div class="avatar">YOU</div><div class="grow"><strong>Personal workspace</strong><small>All weights in kilograms</small></div>').concat(A.icon("settings", "sm"), '</div></div></aside><main class="workspace"><header class="topbar"><div class="breadcrumbs"><span class="mobile-brand hidden"><img src="assets/icon.svg" alt="">FORGE</span><span class="crumb-part">Your training</span><span class="crumb-part soft">/</span><b class="crumb-part">').concat((_a = navs.find((x) => x[0] === route)) == null ? void 0 : _a[2], '</b></div><div class="top-actions"><span class="local-status"><i class="dot"></i>On this device</span>').concat(!Store.native ? '<button class="preview-pill" data-action="preview-info">BROWSER PREVIEW</button>' : "", '<span class="date-label">').concat(A.date(Date.now(), { day: "numeric", month: "short", year: "numeric" }), '</span></div></header><div class="content">').concat(page, '<div class="footer-note">').concat(A.icon("shield", "sm"), ' Fully offline. No accounts, ads, or analytics.</div></div></main><nav class="bottom-nav" aria-label="Main navigation">').concat(bottom, "</nav>").concat(s.session && route !== "session" ? '<button class="floating-timer" data-action="nav" data-route="session">'.concat(A.icon(s.session.timer ? "timer" : "workout"), '<span>Workout in progress</span><b id="floating-timer-text">').concat(s.session.timer ? A.time((s.session.timer.deadline - Date.now()) / 1e3) : "Resume", "</b></button>") : "", "</div>");
+    const lockBanner = Store.locked ? '<div class="notice between wrap" style="margin-bottom:20px" id="storage-lock-banner"><span>'.concat(A.icon("shield", "sm"), " <b>Read-only recovery mode:</b> Saved workspace could not be loaded (").concat(A.escape(Store.error || "needs attention"), '). Automatic saves are locked so your data cannot be overwritten.</span><button class="btn secondary sm" data-action="open-storage-recovery">Recovery options</button></div>') : "";
+    document.getElementById("app").innerHTML = '<div class="shell"><aside class="sidebar"><div class="brand"><img src="assets/icon.svg" alt=""><span class="wordmark">FORGE</span><span class="version">01</span></div><div class="nav-caption">YOUR TRAINING</div><nav aria-label="Main navigation">'.concat(nav, '</nav><div class="sidebar-bottom"><div class="privacy-card">').concat(A.icon("shield"), '<h4>Your progress. Yours only.</h4><p>No accounts. No cloud. Just you,<br>getting a little stronger.</p></div><div class="profile"><div class="avatar">YOU</div><div class="grow"><strong>Personal workspace</strong><small>All weights in kilograms</small></div>').concat(A.icon("settings", "sm"), '</div></div></aside><main class="workspace"><header class="topbar"><div class="breadcrumbs"><span class="mobile-brand hidden"><img src="assets/icon.svg" alt="">FORGE</span><span class="crumb-part">Your training</span><span class="crumb-part soft">/</span><b class="crumb-part">').concat((_a = navs.find((x) => x[0] === route)) == null ? void 0 : _a[2], '</b></div><div class="top-actions"><span class="local-status"><i class="dot"></i>On this device</span>').concat(!Store.native ? '<button class="preview-pill" data-action="preview-info">BROWSER PREVIEW</button>' : "", '<span class="date-label">').concat(A.date(Date.now(), { day: "numeric", month: "short", year: "numeric" }), '</span></div></header><div class="content">').concat(lockBanner).concat(page, '<div class="footer-note">').concat(A.icon("shield", "sm"), ' Fully offline. No accounts, ads, or analytics.</div></div></main><nav class="bottom-nav" aria-label="Main navigation">').concat(bottom, "</nav>").concat(s.session && route !== "session" ? '<button class="floating-timer" data-action="nav" data-route="session">'.concat(A.icon(s.session.timer ? "timer" : "workout"), '<span>Workout in progress</span><b id="floating-timer-text">').concat(s.session.timer ? A.time((s.session.timer.deadline - Date.now()) / 1e3) : "Resume", "</b></button>") : "", "</div>");
   };
   A.navigate = (route) => {
     A.ui.route = route;
@@ -1396,6 +2028,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     let parsed = null, problem = null;
     try {
       parsed = JSON.parse(info.text);
+      E.migrate(parsed);
       E.validate(parsed);
     } catch (e) {
       problem = e.message;
@@ -1406,7 +2039,62 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       return;
     }
     const manual = Object.values(parsed.targets || {}).filter((t) => t && t.manual === true).length;
-    A.dialog("recovery", "Restore the previous workspace?", '<div class="notice info" style="margin-bottom:16px">'.concat(I("clock", "sm"), " Saved ").concat(h(when), " · ").concat(h(parsed.updatedAt ? A.date(parsed.updatedAt) : "unknown date"), '</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>').concat(parsed.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(parsed.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(parsed.bodyweights.length, '</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>').concat(manual, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(parsed.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing and stays on this device. The workspace you are using now becomes the new recovery copy, so you can come back to it.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace '.concat(I("undo", "sm"), "</button>"), { text: info.text }, true);
+    const note = A.Store.locked ? "Restoring is atomic and stays on this device. Your unreadable current workspace will be archived safely in local quarantine instead of overwriting the recovery slot." : "Restoring is all-or-nothing and stays on this device. The workspace you are using now becomes the new recovery copy, so you can come back to it.";
+    A.dialog("recovery", "Restore the previous workspace?", '<div class="notice info" style="margin-bottom:16px">'.concat(I("clock", "sm"), " Saved ").concat(h(when), " · ").concat(h(parsed.updatedAt ? A.date(parsed.updatedAt) : "unknown date"), '</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>').concat(parsed.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(parsed.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(parsed.bodyweights.length, '</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>').concat(manual, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(parsed.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">').concat(h(note), "</div>"), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace '.concat(I("undo", "sm"), "</button>"), { text: info.text }, true);
+  };
+  A.openStorageRecovery = () => {
+    const diag = A.Store.diagnosis || { category: "unknown", error: A.Store.error || "Unreadable workspace", issues: [], canSalvage: false };
+    const categoryLabel = {
+      "corrupt-json": "Corrupt JSON syntax",
+      "storage-read-error": "Native SQLite read error",
+      "invalid-document": "Malformed workspace document",
+      "unsupported-version": diag.newerVersion ? "Newer workspace schema version" : "Unsupported schema version",
+      "invalid-records": "Individual record validation issue"
+    }[diag.category] || "Workspace validation issue";
+    const prev = A.Store.previous();
+    let prevValid = false, prevManual = 0, prevSessions = 0;
+    if (prev.available) {
+      try {
+        const p = JSON.parse(prev.text);
+        E.migrate(p);
+        E.validate(p);
+        prevValid = true;
+        prevManual = Object.values(p.targets || {}).filter((t) => t && t.manual === true).length;
+        prevSessions = Array.isArray(p.sessions) ? p.sessions.length : 0;
+      } catch (e) {
+        prevValid = false;
+      }
+    }
+    const hasRaw = typeof A.Store.rawUnreadable === "string" && A.Store.rawUnreadable.length > 0;
+    const salvageBlock = diag.canSalvage && diag.salvageSummary ? '<div class="notice info" style="margin-top:12px"><div><strong>Recoverable records found:</strong> '.concat(diag.salvageSummary.manualTargets, " manual target override").concat(diag.salvageSummary.manualTargets === 1 ? "" : "s", ", ").concat(diag.salvageSummary.exercises, " exercises, and ").concat(diag.salvageSummary.sessions, " session").concat(diag.salvageSummary.sessions === 1 ? "" : "s", " are intact (").concat(diag.salvageSummary.quarantinedRecordCount, " damaged record").concat(diag.salvageSummary.quarantinedRecordCount === 1 ? "" : "s", " isolated).</div></div>") : "";
+    const prevBlock = prevValid ? '<div class="notice info" style="margin-top:12px"><div><strong>Previous workspace available:</strong> '.concat(prevManual, " manual target override").concat(prevManual === 1 ? "" : "s", " · ").concat(prevSessions, " saved session").concat(prevSessions === 1 ? "" : "s", ".</div></div>") : "";
+    const newerHint = diag.newerVersion ? '<p class="form-hint" style="margin-top:10px">This workspace was saved by a newer version of Forge. Installing the updated APK will open it directly without losing any data.</p>' : "";
+    const buttons = [
+      hasRaw ? '<button class="btn ghost sm" data-action="export-raw-unreadable">'.concat(I("download", "sm"), "Export raw JSON</button>") : "",
+      prevValid ? '<button class="btn secondary sm" data-action="recover-previous">'.concat(I("undo", "sm"), "Previous workspace</button>") : "",
+      diag.canSalvage ? '<button class="btn secondary sm" data-action="salvage-preview">Recover valid data</button>' : "",
+      '<button class="btn primary sm" data-action="import">'.concat(I("upload", "sm"), "Restore a backup</button>"),
+      '<button class="btn danger sm" data-action="reset-locked-prompt">Start fresh…</button>'
+    ].filter(Boolean).join("");
+    A.dialog("storage-error", "Saved workspace needs attention.", '<p class="intro">Forge detected a problem loading your saved workspace (<b>'.concat(h(categoryLabel), '</b>) and locked automatic saves so your stored data is <b>never overwritten</b> by a blank routine.</p><div class="notice">').concat(h(A.Store.error || diag.error || "Unknown error"), "</div>").concat(prevBlock).concat(salvageBlock).concat(newerHint, '<p class="form-hint" style="margin-top:12px">Export the raw workspace first if you want an untouched copy, restore your previous workspace or a JSON backup, or explicitly start fresh after archiving the unreadable data.</p>'), '<div class="flex gap-sm wrap" style="width:100%;justify-content:flex-end">'.concat(buttons, "</div>"), {}, true);
+  };
+  A.openSalvagePreview = () => {
+    if (!A.Store.rawUnreadable) {
+      A.toast("No raw workspace available to inspect.");
+      return;
+    }
+    let plan;
+    try {
+      plan = E.salvageWorkspace(A.Store.rawUnreadable);
+    } catch (e) {
+      A.toast("Could not safely recover records: " + e.message, 7e3);
+      return;
+    }
+    const issueList = plan.issues.slice(0, 8).map((x) => '<div class="summary-line"><span>'.concat(h(x.section), " · ").concat(h(x.id), "</span><strong>").concat(h(x.reason), "</strong></div>")).join("");
+    A.dialog("salvage-preview", "Recover intact training data?", '<p class="intro">Forge verified all intact records in an isolated copy. Nothing is changed until you confirm, and your original raw workspace will first be archived in local quarantine.</p><div class="summary-values"><div class="summary-line"><span>Intact exercises</span><strong>'.concat(plan.summary.exercises, '</strong></div><div class="summary-line"><span>Intact manual targets</span><strong>').concat(plan.summary.manualTargets, '</strong></div><div class="summary-line"><span>Intact sessions</span><strong>').concat(plan.summary.sessions, '</strong></div><div class="summary-line"><span>Damaged records isolated</span><strong>').concat(plan.summary.quarantinedRecordCount, "</strong></div></div>").concat(issueList ? '<h3 style="margin:14px 0 8px">Isolated damaged records</h3><div class="summary-values">'.concat(issueList, "</div>") : ""), '<button class="btn ghost" data-action="open-storage-recovery">Back</button><button class="btn primary" data-action="salvage-confirm">Archive raw & recover '.concat(I("check", "sm"), "</button>"), {}, true);
+  };
+  A.openResetLockedPrompt = () => {
+    A.dialog("reset-locked", "Archive unreadable data and start fresh?", '<p class="intro">This will archive your unreadable workspace in local quarantine first and initialize a new default workspace. Your previous workspace recovery slot is left untouched if available.</p><div class="notice">Only continue if you do not want to restore from Previous workspace or a JSON backup right now.</div>', '<button class="btn ghost" data-action="open-storage-recovery">Back</button><button class="btn danger" data-action="reset-locked-confirm">Archive & start fresh</button>');
   };
   A.openExercise = (id = null) => {
     var _a;
@@ -1661,10 +2349,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     E.migrate(parsed);
     E.validate(parsed);
     A.captureLog();
-    A.Store.restorePrevious(text);
+    const persisted = A.Store.restorePrevious(text);
     A.cancelTimer();
     A.cancelWorkTimer();
-    A.Store.state = E.clone(parsed);
+    A.Store.state = E.clone(persisted || parsed);
     if (!A.Store.state.session) A.Store.state.session = null;
     A.ui.planned = null;
     A.ui.lastCommitted = null;
@@ -1687,14 +2375,77 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.save();
       A.navigate(d.route);
     },
+    "open-storage-recovery": () => A.openStorageRecovery(),
+    "export-raw-unreadable": () => {
+      const raw = A.Store.rawUnreadable;
+      if (!raw) {
+        A.toast("No raw workspace data is available to export.");
+        return;
+      }
+      const name = "forge-unreadable-raw-" + E.localDate() + ".json";
+      if (A.Store.native) {
+        root.Native.exportBackup(raw, name);
+        A.toast("Choose where to save the raw workspace file.");
+      } else {
+        const url = URL.createObjectURL(new Blob([raw], { type: "application/json" })), a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2e3);
+        A.toast("Raw workspace file exported.");
+      }
+    },
+    "salvage-preview": () => A.openSalvagePreview(),
+    "salvage-confirm": () => {
+      var _a2, _b, _c;
+      try {
+        if (!A.Store.rawUnreadable) throw new Error("No raw workspace available to recover.");
+        const plan = E.salvageWorkspace(A.Store.rawUnreadable);
+        const persisted = A.Store.replaceState(plan.state, { reason: "salvage-invalid-records" });
+        A.cancelTimer();
+        A.cancelWorkTimer();
+        A.ui.planned = null;
+        A.ui.lastCommitted = null;
+        A.ui.progressExercise = ((_a2 = persisted.exercises[0]) == null ? void 0 : _a2.id) || "bench-press";
+        syncReminders();
+        if ((_b = persisted.session) == null ? void 0 : _b.timer) A.scheduleTimer();
+        if ((_c = persisted.session) == null ? void 0 : _c.workTimer) A.scheduleWorkTimer();
+        A.close();
+        A.navigate(persisted.session ? "session" : "today");
+        A.toast("Recovered intact workspace (" + plan.summary.manualTargets + " manual target(s) preserved). Original raw data archived safely.", 8e3);
+      } catch (e) {
+        A.toast("Recovery failed: " + e.message + " Your saved data was not changed.", 9e3);
+      }
+    },
+    "reset-locked-prompt": () => A.openResetLockedPrompt(),
+    "reset-locked-confirm": () => {
+      try {
+        const fresh = A.Seed.createState();
+        A.Store.replaceState(fresh, { reason: "explicit-user-reset" });
+        A.cancelTimer();
+        A.cancelWorkTimer();
+        A.ui.planned = null;
+        A.ui.lastCommitted = null;
+        A.ui.progressExercise = fresh.exercises[0].id;
+        syncReminders();
+        A.close();
+        A.navigate("today");
+        A.toast("Unreadable workspace archived in local quarantine and fresh workspace started.", 7e3);
+      } catch (e) {
+        A.toast("Could not reset workspace: " + e.message + " Your saved data was not changed.", 9e3);
+      }
+    },
     "recover-previous": () => A.openRecovery(),
     "recover-confirm": () => {
       const data = A.ui.modal.data;
+      const wasLocked = A.Store.locked;
       try {
         const restored = A.restorePreviousWorkspace(data.text);
         A.close();
         A.navigate(restored.session ? "session" : "today");
-        A.toast("Previous workspace restored. The workspace you were using is kept as the new recovery copy.", 7e3);
+        A.toast(wasLocked ? "Previous workspace restored. Unreadable workspace archived in local quarantine." : "Previous workspace restored. The workspace you were using is kept as the new recovery copy.", 7e3);
       } catch (e) {
         A.toast("Recovery failed: " + e.message + " Your current workspace is unchanged.", 9e3);
       }
@@ -2345,23 +3096,27 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     },
     "restore-confirm": () => {
       var _a2, _b, _c;
-      const imported = E.clone(A.ui.modal.data.imported);
-      A.cancelTimer();
-      A.Store.state = imported;
-      A.ui.planned = null;
-      A.ui.lastCommitted = null;
-      A.ui.progressExercise = imported.exercises[0].id;
-      if (((_a2 = imported.session) == null ? void 0 : _a2.timer) && imported.session.timer.deadline <= Date.now()) imported.session.timer = null;
-      if (imported.session) {
-        if (!imported.session.workTimer || imported.session.workTimer.deadline <= Date.now()) imported.session.workTimer = null;
+      try {
+        const imported = E.clone(A.ui.modal.data.imported);
+        if (((_a2 = imported.session) == null ? void 0 : _a2.timer) && imported.session.timer.deadline <= Date.now()) imported.session.timer = null;
+        if (imported.session) {
+          if (!imported.session.workTimer || imported.session.workTimer.deadline <= Date.now()) imported.session.workTimer = null;
+        }
+        const persisted = A.Store.replaceState(imported, { reason: "import-backup" });
+        A.cancelTimer();
+        A.cancelWorkTimer();
+        A.ui.planned = null;
+        A.ui.lastCommitted = null;
+        A.ui.progressExercise = persisted.exercises[0].id;
+        syncReminders();
+        if ((_b = persisted.session) == null ? void 0 : _b.timer) A.scheduleTimer();
+        if ((_c = persisted.session) == null ? void 0 : _c.workTimer) A.scheduleWorkTimer();
+        A.close();
+        A.navigate(persisted.session ? "session" : "today");
+        A.toast("Workspace restored. All data stays on this device.");
+      } catch (e) {
+        A.toast("Restore failed: " + e.message + " Your current workspace is unchanged.", 9e3);
       }
-      A.save();
-      syncReminders();
-      if ((_b = imported.session) == null ? void 0 : _b.timer) A.scheduleTimer();
-      if ((_c = imported.session) == null ? void 0 : _c.workTimer) A.scheduleWorkTimer();
-      A.close();
-      A.navigate(imported.session ? "session" : "today");
-      A.toast("Workspace restored. All data stays on this device.");
     }
   };
   A.actions = actions;
@@ -2619,6 +3374,6 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (!workResumed) A.toast("Workout resumed. Your last set is safe.", 4e3);
     A.render();
   }
-  if (!A.Store.error) A.save();
-  if (A.Store.error) A.dialog("storage-error", "A storage file needs attention.", '<p class="intro">Your saved state could not be read: '.concat(h(A.Store.error), ". Restore a valid JSON backup in Settings. The app has not overwritten the unreadable state; continuing and making changes creates a new state.</p>"), '<button class="btn ghost" data-action="import">Restore a backup</button><button class="btn primary" data-action="close-modal">Continue with a fresh workspace</button>');
+  if (!A.Store.error && !A.Store.locked) A.save();
+  if (A.Store.error || A.Store.locked) A.openStorageRecovery();
 })(window);
