@@ -1006,6 +1006,52 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 })(typeof window !== "undefined" ? window : globalThis);
 (function(root) {
   "use strict";
+  const format = "forge-targets", version = 1;
+  const validId = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id) && !["__proto__", "constructor", "prototype"].includes(id);
+  const validTime = (n) => Number.isFinite(n) && n >= 0 && n <= 1e14;
+  function decode(doc) {
+    if (!doc || doc.format !== format || doc.version !== version) throw new Error("Unsupported Forge target backup format or version.");
+    if (!validTime(doc.createdAt) || !Array.isArray(doc.targets) || doc.targets.length > 1e3) throw new Error("Invalid target backup.");
+    const ids = /* @__PURE__ */ new Set();
+    for (const t of doc.targets) {
+      if (!t || !validId(t.exerciseId) || ids.has(t.exerciseId) || t.manual !== true || !Number.isFinite(t.weight) || t.weight < 0 || t.weight > 1e3 || !Number.isInteger(t.reps) || t.reps < 1 || t.reps > 3600 || t.overriddenAt !== void 0 && !validTime(t.overriddenAt)) throw new Error("Invalid or duplicate target record.");
+      ids.add(t.exerciseId);
+    }
+    return doc;
+  }
+  function create(state, createdAt = Date.now()) {
+    const targets = [];
+    for (const e of state.exercises) {
+      const t = state.targets[e.id];
+      if ((t == null ? void 0 : t.manual) === true && t.weight !== null) targets.push({ exerciseId: e.id, weight: t.weight, reps: t.reps, manual: true, overriddenAt: t.overriddenAt });
+    }
+    return decode({ format, version, createdAt, workspaceVersion: state.version, targets });
+  }
+  function merge(state, doc) {
+    decode(doc);
+    if (state.session) throw new Error("Finish your active workout before restoring targets.");
+    const known = new Set(state.exercises.map((e) => e.id)), targets = __spreadValues({}, state.targets);
+    let matched = 0, skipped = 0;
+    for (const t of doc.targets) {
+      if (!known.has(t.exerciseId)) {
+        skipped++;
+        continue;
+      }
+      const { exerciseId, weight, reps, manual, overriddenAt } = t;
+      const next = __spreadProps(__spreadValues({}, targets[exerciseId]), { weight, reps, manual });
+      if (overriddenAt === void 0) delete next.overriddenAt;
+      else next.overriddenAt = overriddenAt;
+      targets[exerciseId] = next;
+      matched++;
+    }
+    return { state: __spreadProps(__spreadValues({}, state), { targets }), matched, skipped };
+  }
+  const api = { format, create, decode, merge };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.ForgeTargetBackup = api;
+})(typeof window === "undefined" ? globalThis : window);
+(function(root) {
+  "use strict";
   const native = typeof root.Native !== "undefined", E = root.ForgeEngine;
   const store = { native, error: null, errorCode: null, state: null };
   const CURRENT = "forge.workout.v1", PREVIOUS = CURRENT + ".previous";
@@ -1107,19 +1153,23 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   const checked = (result) => {
     if (result !== "ok") throw new Error(result || "The workspace was not persisted.");
   };
-  store.save = function() {
+  store.save = function(candidate = store.state, sessionId = null) {
     if (store.error || !store.state) fail("workspace_locked", "Saved data is locked for recovery.");
-    if (JSON.stringify(store.state) === baseline) return false;
-    E.validate(store.state);
-    const next = __spreadProps(__spreadValues({}, store.state), { updatedAt: Date.now() }), raw = JSON.stringify(next);
-    if (native) checked(root.Native.saveState(raw, original));
-    else {
+    if (JSON.stringify(candidate) === baseline) return false;
+    E.validate(candidate);
+    const next = __spreadProps(__spreadValues({}, candidate), { updatedAt: Date.now() }), raw = JSON.stringify(next);
+    if (native) {
+      if (sessionId && root.Native.commitWorkout) {
+        const snapshot = JSON.stringify(root.ForgeTargetBackup.create(next));
+        checked(root.Native.commitWorkout(raw, original, sessionId, snapshot));
+      } else checked(root.Native.saveState(raw, original));
+    } else {
       if (current() !== original) fail("workspace_changed", "The saved workspace changed. Reload Forge before editing.");
       rotateBrowser(original, raw, false);
     }
     store.isNew = false;
     original = raw;
-    store.state.updatedAt = next.updatedAt;
+    Object.assign(store.state, next);
     baseline = raw;
     return true;
   };
@@ -1293,7 +1343,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     const nav = navs.map(([id, ico, label]) => '<button class="nav-item '.concat(route === id ? "active" : "", '" data-action="nav" data-route="').concat(id, '">').concat(A.icon(ico), "<span>").concat(label, "</span>").concat(id === "session" && s.session ? '<span class="nav-dot"></span>' : "", "</button>")).join("");
     const bottom = navs.map(([id, ico, label]) => '<button class="'.concat(route === id ? "active" : "", '" data-action="nav" data-route="').concat(id, '" aria-label="').concat(label, '">').concat(A.icon(ico), "<span>").concat(id === "today" ? "Today" : id === "session" ? "Train" : id === "library" ? "Library" : label, "</span>").concat(id === "session" && s.session ? '<i class="nav-dot"></i>' : "", "</button>")).join("");
     const page = A.pages[route] ? A.pages[route]() : "";
-    document.getElementById("app").innerHTML = '<div class="shell"><aside class="sidebar"><div class="brand"><img src="assets/icon.svg" alt=""><span class="wordmark">FORGE</span><span class="version">01</span></div><div class="nav-caption">YOUR TRAINING</div><nav aria-label="Main navigation">'.concat(nav, '</nav><div class="sidebar-bottom"><div class="privacy-card">').concat(A.icon("shield"), '<h4>Your progress. Yours only.</h4><p>No accounts. No cloud. Just you,<br>getting a little stronger.</p></div><div class="profile"><div class="avatar">YOU</div><div class="grow"><strong>Personal workspace</strong><small>All weights in kilograms</small></div>').concat(A.icon("settings", "sm"), '</div></div></aside><main class="workspace"><header class="topbar"><div class="breadcrumbs"><span class="mobile-brand hidden"><img src="assets/icon.svg" alt="">FORGE</span><span class="crumb-part">Your training</span><span class="crumb-part soft">/</span><b class="crumb-part">').concat((_a2 = navs.find((x) => x[0] === route)) == null ? void 0 : _a2[2], '</b></div><div class="top-actions"><span class="local-status"><i class="dot"></i>On this device</span>').concat(!Store.native ? '<button class="preview-pill" data-action="preview-info">BROWSER PREVIEW</button>' : "", '<span class="date-label">').concat(A.date(Date.now(), { day: "numeric", month: "short", year: "numeric" }), '</span></div></header><div class="content">').concat(page, '<div class="footer-note">').concat(A.icon("shield", "sm"), ' Fully offline. No accounts, ads, or analytics.</div></div></main><nav class="bottom-nav" aria-label="Main navigation">').concat(bottom, "</nav>").concat(s.session && route !== "session" ? '<button class="floating-timer" data-action="nav" data-route="session">'.concat(A.icon(s.session.timer ? "timer" : "workout"), '<span>Workout in progress</span><b id="floating-timer-text">').concat(s.session.timer ? A.time((s.session.timer.deadline - Date.now()) / 1e3) : "Resume", "</b></button>") : "", "</div>");
+    document.getElementById("app").innerHTML = '<div class="shell"><aside class="sidebar"><div class="brand"><img src="assets/icon.svg" alt=""><span class="wordmark">FORGE</span><span class="version">01</span></div><div class="nav-caption">YOUR TRAINING</div><nav aria-label="Main navigation">'.concat(nav, '</nav><div class="sidebar-bottom"><div class="privacy-card">').concat(A.icon("shield"), '<h4>Your progress. Yours only.</h4><p>Local by default. Optional<br>email backups are yours.</p></div><div class="profile"><div class="avatar">YOU</div><div class="grow"><strong>Personal workspace</strong><small>All weights in kilograms</small></div>').concat(A.icon("settings", "sm"), '</div></div></aside><main class="workspace"><header class="topbar"><div class="breadcrumbs"><span class="mobile-brand hidden"><img src="assets/icon.svg" alt="">FORGE</span><span class="crumb-part">Your training</span><span class="crumb-part soft">/</span><b class="crumb-part">').concat((_a2 = navs.find((x) => x[0] === route)) == null ? void 0 : _a2[2], '</b></div><div class="top-actions"><span class="local-status"><i class="dot"></i>On this device</span>').concat(!Store.native ? '<button class="preview-pill" data-action="preview-info">BROWSER PREVIEW</button>' : "", '<span class="date-label">').concat(A.date(Date.now(), { day: "numeric", month: "short", year: "numeric" }), '</span></div></header><div class="content">').concat(page, '<div class="footer-note">').concat(A.icon("shield", "sm"), ' Fully offline. No accounts, ads, or analytics.</div></div></main><nav class="bottom-nav" aria-label="Main navigation">').concat(bottom, "</nav>").concat(s.session && route !== "session" ? '<button class="floating-timer" data-action="nav" data-route="session">'.concat(A.icon(s.session.timer ? "timer" : "workout"), '<span>Workout in progress</span><b id="floating-timer-text">').concat(s.session.timer ? A.time((s.session.timer.deadline - Date.now()) / 1e3) : "Resume", "</b></button>") : "", "</div>");
   };
   A.navigate = (route) => {
     A.ui.route = route;
@@ -1422,7 +1472,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   A.pages.settings = () => {
     const s = A.s(), cfg = s.settings, permissions = A.Store.permissions();
     const num = (id, label, desc, min, max) => '<div class="setting-row"><div><strong>'.concat(label, "</strong><small>").concat(desc, '</small></div><input type="number" id="setting-').concat(id, '" value="').concat(cfg[id], '" min="').concat(min, '" max="').concat(max, '" inputmode="numeric" aria-label="').concat(label, '"></div>');
-    return header("Set it up your way.", "Built for your equipment, your schedule, and your next rep.", "", "THE DETAILS THAT MATTER") + '<div class="settings-grid"><div class="stack"><section class="card"><div class="card-title">'.concat(I("timer"), '<h3>Rest & transitions</h3></div><p class="card-desc">Heavy 6–10-rep lifts default to 150 seconds. Each exercise can override this global default.</p>').concat(num("rest", "Default rest", "Seconds · used without an exercise override", 0, 1800)).concat(num("transition", "Superset transition", "Seconds between exercises A and B", 0, 120)).concat(num("warmupRest", "Warm-up rest", "Seconds after each ramp set", 0, 300), '<div class="setting-save"><button class="btn secondary sm" data-action="save-timers">Save timer defaults ').concat(I("check", "sm"), "</button></div>").concat(A.switch("sound", "Completion sound", "A short two-tone cue when your timer ends.")).concat(A.switch("vibrate", "Completion vibration", "Feel the cue without watching the screen.")).concat(A.switch("keepAwake", "Keep screen awake", "On while a session is active and Forge is open."), '<button class="link-btn" data-action="test-alert">').concat(I("bell", "sm"), 'Test completion alert</button></section><section class="card"><div class="card-title">').concat(I("layers"), '<h3>Training preferences</h3></div><p class="card-desc">Small details that keep the session moving.</p>').concat(A.switch("warmups", "Warm-up ramps", "3 loadable ramp sets before the five main compounds.")).concat(A.switch("triples", "Allow triple sets", "Only if every pair in the triple is compatible.")).concat(A.switch("effort", "Optional effort rating", "Log 0, 1, 2, or 3+ reps left after a working set.")).concat(num("safeJump", "Safe-jump cap", "Maximum suggested increase in percent", 1, 100)).concat(num("stallSessions", "Stall window", "Complete sessions with no improvement", 2, 20), '<div class="setting-save"><button class="btn secondary sm" data-action="save-progression">Save progression preferences</button></div></section><section class="card"><div class="card-title">').concat(I("swap"), '<h3>Pairing rules</h3></div><p class="card-desc">Forge follows your table, not guesses about muscles. Substitutes inherit their source exercise’s group. Deadlift, Squats, and Farmer Carries remain solo.</p><button class="btn ghost full" data-action="pairing">').concat(I("layers", "sm"), 'Edit allowed pairings</button></section></div><div class="stack"><section class="card"><div class="card-title">').concat(I("workout"), '<h3>Your loadable weights</h3></div><p class="card-desc">Every target rounds to weights you actually have. Dumbbell weights are per hand; barbell plates are entered as pairs.</p><div class="summary-values"><div class="summary-line"><span>Bar weight</span><strong>').concat(A.kg(cfg.barWeight), ' kg</strong></div><div class="summary-line"><span>Plate denominations</span><strong>').concat(cfg.plates.length, '</strong></div><div class="summary-line"><span>Dumbbell options</span><strong>').concat(cfg.dumbbells.length, '</strong></div><div class="summary-line"><span>Cable stack options</span><strong>').concat(cfg.cables.length, '</strong></div></div><button class="btn ghost full" data-action="equipment">').concat(I("edit", "sm"), 'Configure equipment</button></section><section class="card"><div class="card-title">').concat(I("bell"), '<h3>Training reminders</h3></div><p class="card-desc">Optional local notifications. No messages, no server. ').concat(A.Store.native ? "" : "Android APK required for reliable reminders.", '</p><div class="reminder-days">').concat([1, 2, 3, 4, 5, 6, 0].map((d, i) => '<button class="reminder-day '.concat(cfg.reminders.days.includes(d) ? "selected" : "", '" data-action="reminder-day" data-day="').concat(d, '" aria-label="').concat(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i], '">').concat(["M", "T", "W", "T", "F", "S", "S"][i], "</button>")).join(""), '</div><label class="field-label" for="reminder-time">Local time</label><input type="time" id="reminder-time" value="').concat(cfg.reminders.time, '"><p class="form-hint">').concat(cfg.reminders.days.length ? cfg.reminders.days.length + " day(s) selected." : "Off. Select a day to enable.", '</p></section><section class="card"><div class="card-title">').concat(I("shield"), '<h3>Background readiness</h3></div><p class="card-desc">').concat(A.Store.native ? "A native foreground timer and wake lock keep countdowns running with the screen off. An exact alarm is a process-kill fallback." : "This browser is an interactive preview. Install the APK for native screen-off timers, sound, vibration, and scheduled reminders.", '</p><div class="setting-row"><div><strong>Notifications</strong><small>').concat(permissions.notifications ? "Allowed" : "Allow for timer status and reminders", '</small></div><button class="btn ghost sm" data-action="notification-permission">').concat(permissions.notifications ? "Review" : "Allow", '</button></div><div class="setting-row"><div><strong>Exact alarm fallback</strong><small>').concat(permissions.exact ? "Allowed" : "Recommended for timer recovery if Android kills the app", '</small></div><button class="btn ghost sm" data-action="alarm-permission">').concat(permissions.exact ? "Review" : "Allow", '</button></div><p class="form-hint">Android “Force stop” disables timers and reminders. Some manufacturers require unrestricted battery use; test one timer with the screen off.</p></section><section class="card"><div class="card-title">').concat(I("download"), '<h3>Backup & restore</h3></div><p class="card-desc">Your entire workspace in one JSON file: exercises, settings, targets, every set, and your active session. Keep a copy somewhere safe.</p><div class="backup-buttons"><button class="btn secondary" data-action="export">').concat(I("download", "sm"), 'Export JSON</button><button class="btn ghost" data-action="import">').concat(I("upload", "sm"), 'Restore JSON</button></div><hr class="card-rule"><div class="between"><div class="grow"><strong>Previous workspace</strong><small>The state saved just before your latest save, kept on this device only.</small></div><button class="btn ghost sm" data-action="recover-previous">').concat(I("undo", "sm"), 'Inspect</button></div></section><section class="card"><div class="card-title">').concat(I("info"), '<h3>Forge 1.0</h3></div><p class="card-desc">Personal-use training. No network permission, login, advertising, or analytics. Android stores data in private SQLite. Browser preview uses this browser’s local storage.</p><button class="link-btn" data-action="help">How progression works ').concat(I("arrow", "sm"), "</button></section></div></div>");
+    return header("Set it up your way.", "Built for your equipment, your schedule, and your next rep.", "", "THE DETAILS THAT MATTER") + '<div class="settings-grid"><div class="stack"><section class="card"><div class="card-title">'.concat(I("timer"), '<h3>Rest & transitions</h3></div><p class="card-desc">Heavy 6–10-rep lifts default to 150 seconds. Each exercise can override this global default.</p>').concat(num("rest", "Default rest", "Seconds · used without an exercise override", 0, 1800)).concat(num("transition", "Superset transition", "Seconds between exercises A and B", 0, 120)).concat(num("warmupRest", "Warm-up rest", "Seconds after each ramp set", 0, 300), '<div class="setting-save"><button class="btn secondary sm" data-action="save-timers">Save timer defaults ').concat(I("check", "sm"), "</button></div>").concat(A.switch("sound", "Completion sound", "A short two-tone cue when your timer ends.")).concat(A.switch("vibrate", "Completion vibration", "Feel the cue without watching the screen.")).concat(A.switch("keepAwake", "Keep screen awake", "On while a session is active and Forge is open."), '<button class="link-btn" data-action="test-alert">').concat(I("bell", "sm"), 'Test completion alert</button></section><section class="card"><div class="card-title">').concat(I("layers"), '<h3>Training preferences</h3></div><p class="card-desc">Small details that keep the session moving.</p>').concat(A.switch("warmups", "Warm-up ramps", "3 loadable ramp sets before the five main compounds.")).concat(A.switch("triples", "Allow triple sets", "Only if every pair in the triple is compatible.")).concat(A.switch("effort", "Optional effort rating", "Log 0, 1, 2, or 3+ reps left after a working set.")).concat(num("safeJump", "Safe-jump cap", "Maximum suggested increase in percent", 1, 100)).concat(num("stallSessions", "Stall window", "Complete sessions with no improvement", 2, 20), '<div class="setting-save"><button class="btn secondary sm" data-action="save-progression">Save progression preferences</button></div></section><section class="card"><div class="card-title">').concat(I("swap"), '<h3>Pairing rules</h3></div><p class="card-desc">Forge follows your table, not guesses about muscles. Substitutes inherit their source exercise’s group. Deadlift, Squats, and Farmer Carries remain solo.</p><button class="btn ghost full" data-action="pairing">').concat(I("layers", "sm"), 'Edit allowed pairings</button></section></div><div class="stack"><section class="card"><div class="card-title">').concat(I("workout"), '<h3>Your loadable weights</h3></div><p class="card-desc">Every target rounds to weights you actually have. Dumbbell weights are per hand; barbell plates are entered as pairs.</p><div class="summary-values"><div class="summary-line"><span>Bar weight</span><strong>').concat(A.kg(cfg.barWeight), ' kg</strong></div><div class="summary-line"><span>Plate denominations</span><strong>').concat(cfg.plates.length, '</strong></div><div class="summary-line"><span>Dumbbell options</span><strong>').concat(cfg.dumbbells.length, '</strong></div><div class="summary-line"><span>Cable stack options</span><strong>').concat(cfg.cables.length, '</strong></div></div><button class="btn ghost full" data-action="equipment">').concat(I("edit", "sm"), 'Configure equipment</button></section><section class="card"><div class="card-title">').concat(I("bell"), '<h3>Training reminders</h3></div><p class="card-desc">Optional local notifications. No messages, no server. ').concat(A.Store.native ? "" : "Android APK required for reliable reminders.", '</p><div class="reminder-days">').concat([1, 2, 3, 4, 5, 6, 0].map((d, i) => '<button class="reminder-day '.concat(cfg.reminders.days.includes(d) ? "selected" : "", '" data-action="reminder-day" data-day="').concat(d, '" aria-label="').concat(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i], '">').concat(["M", "T", "W", "T", "F", "S", "S"][i], "</button>")).join(""), '</div><label class="field-label" for="reminder-time">Local time</label><input type="time" id="reminder-time" value="').concat(cfg.reminders.time, '"><p class="form-hint">').concat(cfg.reminders.days.length ? cfg.reminders.days.length + " day(s) selected." : "Off. Select a day to enable.", '</p></section><section class="card"><div class="card-title">').concat(I("shield"), '<h3>Background readiness</h3></div><p class="card-desc">').concat(A.Store.native ? "A native foreground timer and wake lock keep countdowns running with the screen off. An exact alarm is a process-kill fallback." : "This browser is an interactive preview. Install the APK for native screen-off timers, sound, vibration, and scheduled reminders.", '</p><div class="setting-row"><div><strong>Notifications</strong><small>').concat(permissions.notifications ? "Allowed" : "Allow for timer status and reminders", '</small></div><button class="btn ghost sm" data-action="notification-permission">').concat(permissions.notifications ? "Review" : "Allow", '</button></div><div class="setting-row"><div><strong>Exact alarm fallback</strong><small>').concat(permissions.exact ? "Allowed" : "Recommended for timer recovery if Android kills the app", '</small></div><button class="btn ghost sm" data-action="alarm-permission">').concat(permissions.exact ? "Review" : "Allow", '</button></div><p class="form-hint">Android “Force stop” disables timers and reminders. Some manufacturers require unrestricted battery use; test one timer with the screen off.</p></section><section class="card"><div class="card-title">').concat(I("download"), '<h3>Backup & restore</h3></div><p class="card-desc">Your entire workspace in one JSON file: exercises, settings, targets, every set, and your active session. Keep a copy somewhere safe.</p><div class="backup-buttons"><button class="btn secondary" data-action="export">').concat(I("download", "sm"), 'Export JSON</button><button class="btn ghost" data-action="import">').concat(I("upload", "sm"), 'Restore JSON</button></div><hr class="card-rule"><div class="between"><div class="grow"><strong>Previous workspace</strong><small>The state saved just before your latest save, kept on this device only.</small></div><button class="btn ghost sm" data-action="recover-previous">').concat(I("undo", "sm"), 'Inspect</button></div></section><section class="card"><div class="card-title">').concat(I("info"), '<h3>Forge 1.0</h3></div><p class="card-desc">Personal-use training. No Forge account, ads, or analytics. Android stores data in private SQLite. Network access is used only for email backups you configure.</p><button class="link-btn" data-action="help">How progression works ').concat(I("arrow", "sm"), "</button></section></div></div>");
   };
 })(window);
 (function(root) {
@@ -1470,6 +1520,24 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     const nearest = [...loads].sort((a, b) => Math.abs(a - Number(weight)) - Math.abs(b - Number(weight))).slice(0, 4);
     const unitLabel = e.type === "timed" ? "Seconds" : "Target reps";
     A.dialog("target", h(e.name), '<p class="intro">Set the next target for this lift. Values you enter are saved <b>exactly</b>: not rounded to your equipment and not clamped to the exercise range.</p>'.concat(suggestion && sug ? '<div class="notice info" style="margin-bottom:18px">'.concat(h(sug.reason), "</div>") : "").concat(t.manual ? '<div class="notice info" style="margin-bottom:18px">'.concat(I("edit", "sm"), " Current manual override: ").concat(h(A.load(e, t.weight, t.reps)), ", saved exactly as entered.</div>") : "", '<div class="form-grid"><label><span class="field-label">').concat(e.equipment === "bodyweight" ? "Added weight" : "Weight", " · kg ").concat(e.equipment === "dumbbell" ? "per hand" : "", '</span><input id="target-weight" type="number" min="').concat(E.LIMITS.weight.min, '" max="').concat(E.LIMITS.weight.max, '" step="any" inputmode="decimal" value="').concat(weight, '" aria-label="Target weight in kilograms"></label><label><span class="field-label">').concat(unitLabel, " · normal range ").concat(e.min, "–").concat(e.max, '</span><input id="target-reps" type="number" min="').concat(E.LIMITS.reps.min, '" max="').concat(E.LIMITS.reps.max, '" step="1" inputmode="numeric" value="').concat(reps, '" aria-label="').concat(unitLabel, '"></label></div><p class="form-hint">Absolute limits: ').concat(E.LIMITS.weight.min, "–").concat(E.LIMITS.weight.max, " kg and ").concat(E.LIMITS.reps.min, "–").concat(E.LIMITS.reps.max, " ").concat(e.type === "timed" ? "seconds" : "reps", ". Anything inside those limits is kept as a manual override; the ").concat(e.min, "–").concat(e.max, " range only guides automatic progression.").concat(nearest.length ? " Closest saved loads: " + nearest.map((v) => A.kg(v) + " kg").join(", ") + "." : "", "</p>"), close + '<button class="btn primary" data-action="save-target">Save target ' + I("check", "sm") + "</button>", { id, suggestion });
+  };
+  A.openEmailBackups = () => {
+    if (!A.Store.native || !root.Native.emailBackupStatus) {
+      A.toast("Automatic email backups are available in the Android app.");
+      return;
+    }
+    const s = JSON.parse(root.Native.emailBackupStatus());
+    if (s.error) {
+      A.toast(s.error);
+      return;
+    }
+    const time = (value) => value ? h(new Date(value).toLocaleString()) : "Never";
+    A.dialog(
+      "email-backups",
+      "Email backups",
+      '<p class="intro">After a workout is saved, Forge can email your manually configured targets through your own Google Apps Script. History and automatic targets are not sent.</p><div class="form-grid"><label class="check-label span-two"><input id="email-enabled" type="checkbox" '.concat(s.enabled ? "checked" : "", '>Enable automatic email after workout commits</label><label class="span-two"><span class="field-label">Recipient email</span><input id="email-recipient" type="email" maxlength="254" value="').concat(h(s.email), '"></label><label class="span-two"><span class="field-label">Apps Script web-app URL (ends in /exec)</span><input id="email-url" type="url" value="').concat(h(s.url), '"></label><label class="span-two"><span class="field-label">Shared token</span><input id="email-token" type="password" maxlength="160" autocomplete="off" placeholder="').concat(s.hasToken ? "Saved · leave blank to keep" : "32+ random characters", '"></label><label class="check-label span-two"><input type="checkbox" id="email-clear-token">Clear the token (disable automatic backups first)</label></div><p class="form-hint">Save the settings before testing or sending. A queued item stays on this device until the script confirms receipt.</p><div class="notice info">Pending: ').concat(s.pending || 0, " · Failed attempts: ").concat(s.failed || 0, "<br>Last backup accepted: ").concat(time(s.lastSuccess), "<br>Last test accepted: ").concat(time(s.lastTest)).concat(s.lastError ? "<br>Last error: " + h(s.lastError) : "").concat(s.disabledPending ? "<br>Some queued workout backups are paused while automatic backups are disabled." : "").concat(s.differentDestination ? "<br>Backups for a previous URL or recipient are paused, not deleted." : "", "</div>"),
+      '<button class="btn ghost" data-action="email-refresh">Refresh status</button><button class="btn ghost" data-action="email-retry">Retry</button><button class="btn ghost" data-action="email-test">Test Email</button><button class="btn ghost" data-action="email-send">Send Backup Now</button><button class="btn primary" data-action="email-save">Save settings</button>'
+    );
   };
   A.openRecovery = () => {
     const info = A.Store.previous();
@@ -1705,15 +1773,15 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (!sess) return;
     confirmPending();
     if ($("finish-note")) sess.note = $("finish-note").value.slice(0, 5e3);
+    const staged = E.clone(A.s()), done = E.finishSession(staged);
+    A.Store.save(staged, done.id);
     A.cancelTimer();
     A.cancelWorkTimer();
-    const done = E.finishSession(A.s());
     A.ui.lastCommitted = done.id;
     A.ui.planned = null;
     A.ui.reviewed = false;
     const first = done.records.find((r) => !r.warmup);
     if (first) A.ui.progressExercise = first.exerciseId;
-    A.save();
     A.screenAwake();
     A.navigate("progress");
     A.toast("COMMITTED. Every set is saved.");
@@ -1736,6 +1804,18 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   A.importData = (text) => {
     try {
       if (text.length > 64 * 1024 * 1024) throw new Error("Backup is larger than the 64 MB safety limit.");
+      let doc;
+      try {
+        doc = JSON.parse(text);
+      } catch (e) {
+      }
+      if ((doc == null ? void 0 : doc.format) === root.ForgeTargetBackup.format) {
+        if (A.Store.error) throw new Error("Restore a full workspace first. A target-only backup cannot replace an unreadable workspace.");
+        const preview = root.ForgeTargetBackup.merge(A.s(), doc);
+        if (!preview.matched) throw new Error("This backup contains no manual targets for exercises in your workspace.");
+        A.dialog("restore-targets", "Restore manual targets?", "<p>".concat(preview.matched, " matching manual target(s) will be replaced. ").concat(preview.skipped, " unknown exercise(s) will be skipped. History, settings, and other targets will not change.</p><p>Forge saves a safety copy first.</p>"), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-targets-confirm">Restore targets</button>', { doc });
+        return;
+      }
       const imported = A.Store.decode(text);
       A.dialog("restore", "Restore this workspace?", '<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>'.concat(imported.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(imported.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(imported.bodyweights.length, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(imported.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data '.concat(I("upload", "sm"), "</button>"), { text });
     } catch (e) {
@@ -1790,7 +1870,47 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.toast("JSON backup exported.");
     }
   };
+  const emailResult = (result) => {
+    if (result !== "ok") throw new Error(result || "The email action could not be saved.");
+  };
   const actions = {
+    "email-backups": () => A.openEmailBackups(),
+    "email-refresh": () => A.openEmailBackups(),
+    "email-save": () => {
+      const token = $("email-token");
+      try {
+        emailResult(root.Native.configureEmailBackup(JSON.stringify({ email: $("email-recipient").value, url: $("email-url").value, token: token.value, enabled: $("email-enabled").checked, clearToken: $("email-clear-token").checked })));
+      } finally {
+        token.value = "";
+      }
+      A.openEmailBackups();
+      A.toast("Email backup settings saved.");
+    },
+    "email-test": () => {
+      emailResult(root.Native.queueEmailBackup("test", ""));
+      A.openEmailBackups();
+      A.toast("Test email queued.");
+    },
+    "email-send": () => {
+      A.Store.save();
+      emailResult(root.Native.queueEmailBackup("manual", JSON.stringify(root.ForgeTargetBackup.create(A.s()))));
+      A.openEmailBackups();
+      A.toast("Target backup queued.");
+    },
+    "email-retry": () => {
+      emailResult(root.Native.retryEmailBackups());
+      A.openEmailBackups();
+      A.toast("Retry scheduled.");
+    },
+    "restore-targets-confirm": () => {
+      const merged = root.ForgeTargetBackup.merge(A.s(), A.ui.modal.data.doc);
+      if (!merged.matched) throw new Error("No matching exercises remain.");
+      A.Store.restore(JSON.stringify(merged.state), "targets");
+      A.ui.planned = null;
+      A.close();
+      A.render();
+      A.toast("Saved " + merged.matched + " manual target(s). Other workspace data was not changed.");
+    },
     "nav": (d) => {
       A.captureLog();
       A.save();

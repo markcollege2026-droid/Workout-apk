@@ -32,7 +32,7 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
         MainActivity activity = (MainActivity) startActivitySync(new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         final String fixture = "workspace-integrity-fixture.sqlite";
         activity.deleteDatabase(fixture);
-        try (MainActivity.WorkspaceDatabase db = activity.new WorkspaceDatabase(fixture)) {
+        try (MainActivity.WorkspaceDatabase db = new MainActivity.WorkspaceDatabase(activity,fixture)) {
             SQLiteDatabase sql = db.getWritableDatabase();
             check(!db.row(1).getBoolean("available"), "a missing row was reported present");
             String broken = "{broken json";
@@ -65,9 +65,52 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
             db.persist(large, migrated, null, false);
             check(large.equals(db.row(1).getString("state")), "a valid large workspace did not survive CursorWindow chunking");
             check(sql.getVersion()==1,"restore must not change SQLite schema version");
+            checkEmailQueue(activity,db,sql,fixture,large);
         } finally {
             activity.deleteDatabase(fixture);
             runOnMainSync(activity::finish);
         }
     }
+    private void checkEmailQueue(MainActivity activity, MainActivity.WorkspaceDatabase db, SQLiteDatabase sql, String fixture,String original) throws Exception {
+        // No Google deployment is contacted. Use the actual Android outbox and simulate
+        // failures/acknowledgements at the same seam used by the background job.
+        try {
+            EmailBackups.configure(activity,"{\"enabled\":true,\"email\":\"fixture@example.com\",\"url\":\"https://script.google.com/macros/s/fixture-only/exec\",\"token\":\"01234567890123456789012345678901\"}");
+            EmailBackups.Config c=new EmailBackups.Config(activity);
+            check(c.ready(),"backup configuration did not persist");
+            String committed="{\"version\":2,\"committed\":true}";
+            EmailBackups.Event event=EmailBackups.Event.create(c,"session","fixture", "{\"format\":\"forge-targets\",\"version\":1,\"createdAt\":123,\"targets\":[]}");
+            try {
+                db.persist(committed,"stale",null,false,event);
+                throw new AssertionError("stale workout commit was accepted");
+            } catch(IllegalStateException expected) { }
+            check(EmailBackups.status(sql,c).getInt("pending")==0,"failed workout created an email event");
+            db.persist(committed,original,null,false,event);
+            EmailBackups.enqueue(sql,event);
+            check(EmailBackups.status(sql,c).getInt("pending")==1,"one session did not produce exactly one pending event");
+            db.close();
+            try (MainActivity.WorkspaceDatabase reopened=new MainActivity.WorkspaceDatabase(activity,fixture)) {
+                SQLiteDatabase disk=reopened.getWritableDatabase();
+                long now=System.currentTimeMillis();
+                EmailBackups.Event pending=EmailBackups.next(disk,c,now);
+                check(pending!=null&&pending.id.equals(event.id)&&pending.payload.equals(event.payload),"offline queue did not survive DB reopen");
+                check(committed.equals(reopened.row(1).getString("state")),"workout history did not persist with the event");
+                EmailBackups.retryLater(disk,pending,"connection_or_response_error",now);
+                check(EmailBackups.next(disk,c,now)==null,"failure did not back off");
+                check(EmailBackups.status(disk,c).getInt("failed")==1,"failed event was not retained");
+                check(committed.equals(reopened.row(1).getString("state")),"an email failure changed committed workout data");
+                EmailBackups.retry(disk,c);
+                pending=EmailBackups.next(disk,c,now);
+                check(pending!=null&&pending.attempts==1,"manual retry did not release the backoff");
+                EmailBackups.delivered(disk,pending,now);
+                EmailBackups.enqueue(disk,event);
+                check(EmailBackups.status(disk,c).getInt("pending")==0,"acknowledged or duplicate event remained pending");
+                check(EmailBackups.status(disk,c).getLong("lastSuccess")==now,"acknowledgement timestamp was not persisted");
+                try(Cursor r=disk.rawQuery("SELECT payload FROM "+EmailBackups.TABLE+" WHERE id=?",new String[]{event.id})){
+                    check(r.moveToFirst()&&r.isNull(0),"confirmed snapshot was not removed from the queue");
+                }
+            }
+        } finally { EmailBackups.prefs(activity).edit().clear().commit(); }
+    }
+
 }

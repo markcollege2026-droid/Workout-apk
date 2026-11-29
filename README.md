@@ -1,6 +1,6 @@
 # Workout-apk — Forge
 
-**Forge** is a private, offline progressive-overload workout app for Android 8.0+ (API 26), built as a dependency-free vanilla-JS web core inside a small native Java WebView shell with transactional SQLite storage. No accounts, no cloud, no ads, no analytics — the APK requests no INTERNET permission.
+**Forge** is a private, offline progressive-overload workout app for Android 8.0+ (API 26), built as a dependency-free vanilla-JS web core inside a small native Java WebView shell with transactional SQLite storage. No Forge accounts, ads, or analytics. Workout data stays local by default, with [optional email backups](forge-workout/docs/EMAIL-BACKUPS.md) through your own Google Apps Script.
 
 | | |
 |---|---|

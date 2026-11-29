@@ -172,7 +172,7 @@ jobs:
           rm -rf release
           bash scripts/build-apk.sh
 
-      - name: Verify APK, offline permissions, and provenance
+      - name: Verify APK, network permissions, and provenance
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
@@ -183,10 +183,13 @@ jobs:
           "$BT/zipalign" -c 4 release/Forge-Workout.apk
           "$BT/aapt2" dump badging release/Forge-Workout.apk > release/apk-manifest.txt
           "$BT/aapt2" dump xmltree --file AndroidManifest.xml release/Forge-Workout.apk > release/apk-manifest-tree.txt
-          if grep -Fq "uses-permission: name='android.permission.INTERNET'" release/apk-manifest.txt; then
-            echo "::error::Unexpected INTERNET permission. This app must stay offline."
-            exit 1
-          fi
+          # Only the native, opt-in Apps Script job gets network access. Keep the
+          # WebView network block/CSP and do not add storage permissions.
+          grep -Fq "uses-permission: name='android.permission.INTERNET'" release/apk-manifest.txt
+          grep -Fq "uses-permission: name='android.permission.ACCESS_NETWORK_STATE'" release/apk-manifest.txt
+          grep -Fq 'android:usesCleartextTraffic' release/apk-manifest-tree.txt
+          grep -Fq 'setBlockNetworkLoads(true)' android/app/src/main/java/app/forge/workout/MainActivity.java
+          grep -Fq "connect-src 'none'" www/index.html
           # The shipped personal-release APK must not be debuggable (this also disables WebView debugging).
           python3 - <<'MANIFEST'
           import re, sys
@@ -261,7 +264,9 @@ jobs:
               source = hashlib.sha256(Path('www/forge.js').read_bytes()).hexdigest()
               assert packaged == source, 'APK bundle differs from www/forge.js'
               manifest_text = Path('release/apk-manifest.txt').read_text()
-              assert 'android.permission.INTERNET' not in manifest_text
+              assert 'android.permission.INTERNET' in manifest_text
+              assert 'android.permission.READ_EXTERNAL_STORAGE' not in manifest_text
+              assert 'android.permission.WRITE_EXTERNAL_STORAGE' not in manifest_text
               dex = archive.read('classes.dex')
               for symbol in (b'onNativeWorkFinished', b'previousState', b'restorePrevious', b'keepScreenAwake'):
                   assert symbol in dex, 'Compiled code is missing native bridge: ' + symbol.decode()

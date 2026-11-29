@@ -5,11 +5,11 @@ A complete personal-use, offline Android workout app built from your workout spe
 **APK output:** `release/Forge-Workout.apk` locally, or the **Forge-Workout-APK** artifact on GitHub Actions  
 **Android:** 8.0+ (API 26), target/compile SDK 35. One universal APK; no CPU-specific downloads.  
 **Package:** `app.forge.workout`  
-**Privacy:** no Internet permission, accounts, cloud, ads, analytics, or automatic OS cloud backup.
+**Privacy:** local storage by default; no Forge accounts, ads, analytics or automatic OS cloud backup. [Optional email backups](docs/EMAIL-BACKUPS.md) use your own Apps Script deployment.
 
 ## Build on GitHub Actions
 
-The workflow is at the repository root: **`.github/workflows/forge-build-apk.yml`**. Source lives in **`forge-workout/`**. A push on any branch runs the workflow: 146 Node tests and the headless browser UI smoke suite (34 checks), a guard that fails when the checked-in `www/forge.js` bundle drifted from the readable sources, then the APK build and verification. Download **Forge-Workout-APK** from a successful run and extract **Forge-Workout.apk**. Pushing a `v*` tag additionally publishes a **GitHub Release** with the signed APK, its SHA-256 checksum, and build details attached.
+The workflow is at the repository root: **`.github/workflows/forge-build-apk.yml`**. Source lives in **`forge-workout/`**. A push on any branch runs the workflow: the Node tests and headless browser UI smoke suite, a guard that fails when the checked-in `www/forge.js` bundle drifted from the readable sources, then the APK build and verification. Download **Forge-Workout-APK** from a successful run and extract **Forge-Workout.apk**. Pushing a `v*` tag additionally publishes a **GitHub Release** with the signed APK, its SHA-256 checksum, and build details attached.
 
 The matching APK signing key is restored from the **FORGE_WORKOUT_KEYSTORE_B64** Actions secret; it is not public source. Cloud compilation processes app code only, not your phone's workout data. See **GITHUB_ACTIONS.md** for this repository's build details.
 
@@ -189,7 +189,7 @@ SQLite stores the complete versioned workspace document transactionally, plus on
 
 - Linux SDK 35 build completed; aapt2/d8 compilation succeeded.
 - APK alignment and v2/v3 signature verification passed.
-- APK manifest was inspected: **no Internet permission**, package `app.forge.workout`, minSdk 26, targetSdk 35, and **not debuggable** (release builds only; `scripts/build-apk.sh --debug` is the development build and is never shipped).
+- APK manifest was inspected: native-only internet permission for opt-in backups, package `app.forge.workout`, minSdk 26, targetSdk 35, and **not debuggable** (release builds only; `scripts/build-apk.sh --debug` is the development build and is never shipped).
 - **146 Node tests passed**: 45 original engine tests plus 17 manual-override, 18 work-timer, 21 app-layer and 45 recommendation/progression regressions (the app suites run the real bundle in a jsdom window, including the native bridge contract).
 - **31 browser UI checks passed**: complete session workflow, drafts and reload, notes, edit/archive, independent substitutes, history editing (including future-date rejection and accepted-suggestion preservation), real charts, export/restore, malformed-backup rejection, corrupt-storage recovery, 320px layouts, local-file assets, mocked native bridge contracts, unrounded manual targets across reloads, the timed-exercise hold countdown (cancel + early finish), and previous-workspace recovery.
 - **1 November 2026 pass** fixed manual target overrides being rounded/clamped/reverted, added a real timed-exercise work countdown on its own native timer channel, wired the keep-screen-awake setting to the native bridge, completed previous-workspace recovery, and made the personal-release APK non-debuggable. See the addendum in `tests/VERIFICATION.md`.

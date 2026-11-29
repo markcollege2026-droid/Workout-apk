@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlarmManager;
 import android.content.Intent;
+import android.content.Context;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
@@ -43,7 +44,9 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         current = new WeakReference<>(this);
-        db = new WorkspaceDatabase();
+        db = new WorkspaceDatabase(this,"forge.sqlite");
+        EmailBackups.Config emailConfig=new EmailBackups.Config(this);
+        if(emailConfig.ready())EmailBackupJob.schedule(this,true);
         TimerSignals.channels(this);
         getWindow().setStatusBarColor(0xff101114);
         getWindow().setNavigationBarColor(0xff15161b);
@@ -109,12 +112,11 @@ public class MainActivity extends Activity {
     }
     private void message(String text) {callback("onNativeMessage",text);}
 
-    final class WorkspaceDatabase extends SQLiteOpenHelper {
-        WorkspaceDatabase(){ this("forge.sqlite"); }
-        WorkspaceDatabase(String name){
+    static final class WorkspaceDatabase extends SQLiteOpenHelper {
+        WorkspaceDatabase(Context context,String name){
             // Android's default corruption handler may delete the DB and its sidecars.
             // Report the error to the recovery UI instead; do not repair or delete here.
-            super(MainActivity.this,name,null,1, damaged -> Log.w("Forge","Workspace storage integrity error; original files retained"));
+            super(context,name,null,1, damaged -> Log.w("Forge","Workspace storage integrity error; original files retained"));
             setWriteAheadLoggingEnabled(true);
         }
         @Override public void onCreate(SQLiteDatabase db){
@@ -158,7 +160,10 @@ public class MainActivity extends Activity {
                 return c.moveToFirst()&&c.getInt(0)==1;
             }
         }
-        synchronized void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive){
+        void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive){
+            persist(json,expectedCurrent,expectedPrevious,archive,null);
+        }
+        synchronized void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive,EmailBackups.Event event){
             SQLiteDatabase sql=getWritableDatabase();sql.beginTransaction();
             try{
                 if(!rowEquals(sql,1,expectedCurrent)||(expectedPrevious!=null&&!rowEquals(sql,2,expectedPrevious)))
@@ -178,6 +183,7 @@ public class MainActivity extends Activity {
                 if(sql.insertWithOnConflict("workspace",null,v,SQLiteDatabase.CONFLICT_REPLACE)!=1)
                     throw new IllegalStateException("The workspace was not written.");
                 if(!rowEquals(sql,1,json))throw new IllegalStateException("The restored workspace could not be verified.");
+                if(event!=null)EmailBackups.enqueue(sql,event);
                 sql.setTransactionSuccessful();
             }finally{sql.endTransaction();}
         }
@@ -200,6 +206,45 @@ public class MainActivity extends Activity {
                 db.persist(json,expectedCurrent,expectedPrevious,archive);return "ok";
             }catch(IllegalStateException e){return e.getMessage();}
             catch(Exception e){return "Workspace write failed. No restore was confirmed.";}
+        }
+        @JavascriptInterface public String commitWorkout(String json,String expectedCurrent,String sessionId,String snapshot){
+            try{
+                if(!supportedState(new JSONObject(json)))return "Unsupported workspace version.";
+                EmailBackups.Config c=new EmailBackups.Config(MainActivity.this);
+                EmailBackups.Event event=c.enabled?EmailBackups.Event.create(c,"session",sessionId,snapshot):null;
+                db.persist(json,expectedCurrent,null,false,event);
+                if(event!=null)EmailBackupJob.schedule(MainActivity.this,true);
+                return "ok";
+            }catch(Exception e){return "The workout could not be saved. Your active workout is still open.";}
+        }
+        @JavascriptInterface public String emailBackupStatus(){
+            try{return EmailBackups.status(db.getWritableDatabase(),new EmailBackups.Config(MainActivity.this)).toString();}
+            catch(Exception e){return "{\"error\":\"Could not read the email backup queue.\"}";}
+        }
+        @JavascriptInterface public String configureEmailBackup(String json){
+            try{
+                EmailBackups.configure(MainActivity.this,json);
+                if(new EmailBackups.Config(MainActivity.this).ready())EmailBackupJob.schedule(MainActivity.this,true);
+                return "ok";
+            }catch(IllegalArgumentException|IllegalStateException e){return e.getMessage();}
+            catch(Exception e){return "Email backup settings were not saved.";}
+        }
+        @JavascriptInterface public String queueEmailBackup(String kind,String snapshot){
+            if(!"test".equals(kind)&&!"manual".equals(kind))return "Unknown email action.";
+            try{
+                EmailBackups.Config config=new EmailBackups.Config(MainActivity.this);
+                EmailBackups.enqueue(db.getWritableDatabase(),EmailBackups.Event.create(config,kind,"",snapshot));
+                EmailBackupJob.schedule(MainActivity.this,true);return "ok";
+            }catch(IllegalArgumentException e){return e.getMessage();}
+            catch(Exception e){return "The email was not queued.";}
+        }
+        @JavascriptInterface public String retryEmailBackups(){
+            try{
+                EmailBackups.Config config=new EmailBackups.Config(MainActivity.this);
+                if(!config.ready())return "Save the recipient, Apps Script URL and token first.";
+                EmailBackups.retry(db.getWritableDatabase(),config);
+                EmailBackupJob.schedule(MainActivity.this,true);return "ok";
+            }catch(Exception e){return "Could not schedule a retry.";}
         }
         private boolean screenAwake;
         /** The WebView reports the desired state on every save; only changes touch the window. */

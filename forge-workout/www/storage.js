@@ -80,17 +80,22 @@ const rotateBrowser=(old,next,archive)=>{
   }
 };
 const checked=result=>{if(result!=='ok')throw new Error(result||'The workspace was not persisted.');};
-store.save=function(){
+store.save=function(candidate=store.state,sessionId=null){
   if(store.error||!store.state)fail('workspace_locked','Saved data is locked for recovery.');
-  if(JSON.stringify(store.state)===baseline)return false;
-  E.validate(store.state);
-  const next={...store.state,updatedAt:Date.now()},raw=JSON.stringify(next);
-  if(native)checked(root.Native.saveState(raw,original));
+  if(JSON.stringify(candidate)===baseline)return false;
+  E.validate(candidate);
+  const next={...candidate,updatedAt:Date.now()},raw=JSON.stringify(next);
+  if(native){
+    if(sessionId&&root.Native.commitWorkout){
+      const snapshot=JSON.stringify(root.ForgeTargetBackup.create(next));
+      checked(root.Native.commitWorkout(raw,original,sessionId,snapshot));
+    }else checked(root.Native.saveState(raw,original));
+  }
   else{
     if(current()!==original)fail('workspace_changed','The saved workspace changed. Reload Forge before editing.');
     rotateBrowser(original,raw,false);
   }
-  store.isNew=false;original=raw;store.state.updatedAt=next.updatedAt;baseline=raw;
+  store.isNew=false;original=raw;Object.assign(store.state,next);baseline=raw;
   return true;
 };
 store.restore=function(text,which){

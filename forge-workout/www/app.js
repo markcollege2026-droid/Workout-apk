@@ -74,9 +74,13 @@ const confirmPending=()=>{
 const commitActual=()=>{
   const sess=A.s().session;if(!sess)return;
   confirmPending();if($('finish-note'))sess.note=$('finish-note').value.slice(0,5000);
-  A.cancelTimer();A.cancelWorkTimer();const done=E.finishSession(A.s());A.ui.lastCommitted=done.id;A.ui.planned=null;A.ui.reviewed=false;
+  const staged=E.clone(A.s()),done=E.finishSession(staged);
+  // Commit history before reporting success, cancelling timers or scheduling delivery.
+  // The native commit persists the enabled backup snapshot alongside history.
+  A.Store.save(staged,done.id);
+  A.cancelTimer();A.cancelWorkTimer();A.ui.lastCommitted=done.id;A.ui.planned=null;A.ui.reviewed=false;
   const first=done.records.find(r=>!r.warmup);if(first)A.ui.progressExercise=first.exerciseId;
-  A.save();A.screenAwake();A.navigate('progress');A.toast('COMMITTED. Every set is saved.');
+  A.screenAwake();A.navigate('progress');A.toast('COMMITTED. Every set is saved.');
 };
 // Recalculation is the engine's job now: decisions survive history edits, progression
 // settings and equipment changes, and only a new qualifying performance reopens one.
@@ -94,6 +98,15 @@ const applyTargetToSession=(id,weight,reps,manual)=>{
 A.importData=text=>{
   try{
     if(text.length>64*1024*1024)throw new Error('Backup is larger than the 64 MB safety limit.');
+    let doc;
+    try{doc=JSON.parse(text);}catch(e){/* Full workspace decoder reports parse failures. */}
+    if(doc?.format===root.ForgeTargetBackup.format){
+      if(A.Store.error)throw new Error('Restore a full workspace first. A target-only backup cannot replace an unreadable workspace.');
+      const preview=root.ForgeTargetBackup.merge(A.s(),doc);
+      if(!preview.matched)throw new Error('This backup contains no manual targets for exercises in your workspace.');
+      A.dialog('restore-targets','Restore manual targets?',`<p>${preview.matched} matching manual target(s) will be replaced. ${preview.skipped} unknown exercise(s) will be skipped. History, settings, and other targets will not change.</p><p>Forge saves a safety copy first.</p>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-targets-confirm">Restore targets</button>`,{doc});
+      return;
+    }
     const imported=A.Store.decode(text);
     A.dialog('restore','Restore this workspace?',`<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>${imported.exercises.length}</strong></div><div class="summary-line"><span>Saved sessions</span><strong>${imported.sessions.length}</strong></div><div class="summary-line"><span>Body weight entries</span><strong>${imported.bodyweights.length}</strong></div><div class="summary-line"><span>Active workout</span><strong>${imported.session?'Yes · will resume':'No'}</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data ${I('upload','sm')}</button>`,{text});
   }catch(e){A.toast('Restore rejected: '+e.message,7000);}
@@ -123,7 +136,30 @@ const exportText=(text,name)=>{
   if(A.Store.native){root.Native.exportBackup(text,name);A.toast('Choose where to save your backup.');}
   else{const url=URL.createObjectURL(new Blob([text],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);A.toast('JSON backup exported.');}
 };
+const emailResult=result=>{if(result!=='ok')throw new Error(result||'The email action could not be saved.');};
 const actions={
+  'email-backups':()=>A.openEmailBackups(),
+  'email-refresh':()=>A.openEmailBackups(),
+  'email-save':()=>{
+    const token=$('email-token');
+    try{emailResult(root.Native.configureEmailBackup(JSON.stringify({email:$('email-recipient').value,url:$('email-url').value,token:token.value,enabled:$('email-enabled').checked,clearToken:$('email-clear-token').checked})));}
+    finally{token.value='';}
+    A.openEmailBackups();A.toast('Email backup settings saved.');
+  },
+  'email-test':()=>{emailResult(root.Native.queueEmailBackup('test',''));A.openEmailBackups();A.toast('Test email queued.');},
+  'email-send':()=>{
+    // Persist outstanding workspace edits first; never email an unsaved target state.
+    A.Store.save();
+    emailResult(root.Native.queueEmailBackup('manual',JSON.stringify(root.ForgeTargetBackup.create(A.s()))));
+    A.openEmailBackups();A.toast('Target backup queued.');
+  },
+  'email-retry':()=>{emailResult(root.Native.retryEmailBackups());A.openEmailBackups();A.toast('Retry scheduled.');},
+  'restore-targets-confirm':()=>{
+    const merged=root.ForgeTargetBackup.merge(A.s(),A.ui.modal.data.doc);
+    if(!merged.matched)throw new Error('No matching exercises remain.');
+    A.Store.restore(JSON.stringify(merged.state),'targets');
+    A.ui.planned=null;A.close();A.render();A.toast('Saved '+merged.matched+' manual target(s). Other workspace data was not changed.');
+  },
   'nav':d=>{A.captureLog();A.save();A.navigate(d.route);},
   'recover-previous':()=>A.openRecovery(),
   'recover-confirm':()=>restore(A.ui.modal.data.text,'previous'),
