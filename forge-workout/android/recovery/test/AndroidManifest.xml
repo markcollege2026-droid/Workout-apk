@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.forge.workout.recoverytest">
+    <application android:label="Forge Recovery Test" />
+    <instrumentation android:name="app.forge.workout.RecoveryTest" android:targetPackage="app.forge.workout" />
+</manifest>
