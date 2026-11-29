@@ -559,6 +559,56 @@ test('a stale or failed native restore does not report success or change the in-
   }finally{shut(app);}
 });
 
+test('the workout UI sends one snapshot with a successful persistent commit and retains the session after a failed commit',()=>{
+  const commits=[];
+  let fail=true;
+  const native=nativeBridge({commitWorkout:(workspace,previous,id,snapshot)=>{
+    if(fail)return 'Could not persist the workout';
+    commits.push({workspace:JSON.parse(workspace),previous,id,snapshot:JSON.parse(snapshot)});
+    return 'ok';
+  }});
+  const app=boot({native:native.bridge});const {w,A,E}=app;
+  try{
+    E.setTarget(A.s(),E.ex(A.s(),'bench-press'),123.625,13);
+    A.s().session=E.newSession(A.s(),E.plan(A.s(),['chest']));
+    A.s().session.queue=[];
+    const id=A.s().session.id;
+    A.Store.save();
+    assert.throws(()=>A.actions.commit(),/Could not persist/);
+    assert.equal(A.s().session.id,id,'a failed write must leave the workout open');
+    assert.equal(A.s().sessions.length,0);
+    assert.equal(commits.length,0);
+    fail=false;A.actions.commit();A.actions.commit();
+    assert.equal(A.s().session,null);
+    assert.equal(A.s().sessions.length,1);
+    assert.match(toast(w),/COMMITTED/);
+    assert.equal(commits.length,1);
+    assert.equal(commits[0].id,id);
+    assert.equal(commits[0].workspace.sessions[0].id,id);
+    assert.equal(commits[0].snapshot.targets.length,1);
+    assert.equal(commits[0].snapshot.targets[0].exerciseId,'bench-press');
+    assert.equal(commits[0].snapshot.targets[0].weight,commits[0].workspace.targets['bench-press'].weight);
+  }finally{shut(app);}
+});
+
+test('importing an emailed target file in the real UI protects the old workspace and preserves unrelated settings',()=>{
+  const app=boot();const {w,A,E}=app;
+  try{
+    A.s().settings.rest=103;
+    E.setTarget(A.s(),E.ex(A.s(),'incline-bench'),71.25,13);A.Store.save();
+    const prior=w.localStorage.getItem(CURRENT);
+    const file={format:'forge-targets',version:1,createdAt:123,targets:[{exerciseId:'bench-press',weight:179.625,reps:13,manual:true}]};
+    A.importData(JSON.stringify(file));
+    assert.equal(A.ui.modal.type,'restore-targets');
+    A.actions['restore-targets-confirm']();
+    assert.equal(A.s().settings.rest,103);
+    assert.equal(A.s().targets['incline-bench'].weight,71.25);
+    assert.equal(A.s().targets['bench-press'].weight,179.625);
+    const snapshotKey=Object.keys(w.localStorage).find(k=>k.startsWith(CURRENT+'.safety.'));
+    assert.equal(JSON.parse(w.localStorage.getItem(snapshotKey)).current,prior);
+  }finally{shut(app);}
+});
+
 // -------- Priority 7: one complete mixed workout through the real app layer --------
 
 test('a complete workout with a timed hold, logging, rest and COMMIT stays consistent',async()=>{

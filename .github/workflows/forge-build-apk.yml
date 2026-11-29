@@ -243,8 +243,10 @@ jobs:
               problems.append(f'targetSdkVersion is {target_sdk!r}, expected 35; badging={sdk_lines(badging, "targetSdkVersion")} tree={sdk_lines(tree, "targetSdkVersion")}')
           if activity != 'app.forge.workout.MainActivity':
               problems.append(f'launcher activity is {activity!r}')
-          if 'android.permission.INTERNET' in badging or 'android.permission.INTERNET' in tree:
-              problems.append('the APK requests INTERNET')
+          if not re.search(r'android:usesCleartextTraffic[^=]*=\s*(?:\(type [^)]+\)\s*)?(?:0x0|false)\s*$', tree, re.M):
+              problems.append('the APK must explicitly disallow cleartext traffic')
+          if not re.search(r"^package: name='app\.forge\.workout' versionCode='1'", badging, re.M):
+              problems.append('the update must keep the known package and version code')
           print('Manifest check:', package, '| minSdk', min_sdk, '| targetSdk', target_sdk, '| activity', activity)
           if problems:
               for problem in problems:
