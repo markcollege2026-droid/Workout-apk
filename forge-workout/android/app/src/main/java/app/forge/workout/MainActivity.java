@@ -110,62 +110,95 @@ public class MainActivity extends Activity {
     private void message(String text) {callback("onNativeMessage",text);}
 
     final class WorkspaceDatabase extends SQLiteOpenHelper {
-        WorkspaceDatabase(){super(MainActivity.this,"forge.sqlite",null,1);setWriteAheadLoggingEnabled(true);}
+        WorkspaceDatabase(){
+            // Android's default corruption handler may delete the DB and its sidecars.
+            // Report the error to the recovery UI instead; do not repair or delete here.
+            super(MainActivity.this,"forge.sqlite",null,1, damaged -> Log.w("Forge","Workspace storage integrity error; original files retained"));
+            setWriteAheadLoggingEnabled(true);
+        }
         @Override public void onCreate(SQLiteDatabase db){
             db.execSQL("CREATE TABLE workspace (id INTEGER PRIMARY KEY, state TEXT NOT NULL, modified INTEGER NOT NULL)");
         }
         @Override public void onUpgrade(SQLiteDatabase db,int oldV,int newV){
-            // The SQLite table shape has not changed; only the workspace JSON schema has
-            // (v2 adds recommendation decisions, migrated in the WebView). Keep the stored
-            // workspace on upgrade instead of failing.
-            if(oldV<1)onCreate(db);
+            throw new IllegalStateException("Unexpected workspace database schema");
         }
-        synchronized String load(){
-            try(Cursor c=getReadableDatabase().rawQuery("SELECT state FROM workspace WHERE id=1",null)){return c.moveToFirst()?c.getString(0):"";}
-        }
-        synchronized void save(String json){
-            SQLiteDatabase sql=getWritableDatabase();sql.beginTransaction();
-            try{
-                // One last known state stays available to local recovery, never uploaded.
-                sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
-                ContentValues v=new ContentValues();v.put("id",1);v.put("state",json);v.put("modified",System.currentTimeMillis());
-                sql.insertWithOnConflict("workspace",null,v,SQLiteDatabase.CONFLICT_REPLACE);sql.setTransactionSuccessful();
+        synchronized JSONObject row(int id) throws Exception {
+            SQLiteDatabase sql=getReadableDatabase();
+            String[] args={Integer.toString(id)};
+            // Read in chunks on one connection/transaction; a single large TEXT cell can
+            // exceed Android's CursorWindow although the saved workspace is valid JSON.
+            // On a read-only database Android cannot start this transaction; report a read
+            // failure without risking replacement, rather than treating it as an empty DB.
+            sql.beginTransactionNonExclusive();
+            try {
+                long size, modified;
+                try(Cursor c=sql.rawQuery("SELECT length(CAST(state AS BLOB)),modified FROM workspace WHERE id=?",args)){
+                    if(!c.moveToFirst())return new JSONObject().put("available",false);
+                    size=c.getLong(0);modified=c.getLong(1);
+                }
+                if(size>64L*1024*1024)throw new IllegalStateException("Workspace exceeds the read limit");
+                ByteArrayOutputStream bytes=new ByteArrayOutputStream((int)size);
+                for(long offset=1;offset<=size;){
+                    try(Cursor c=sql.rawQuery("SELECT substr(CAST(state AS BLOB),?,65536) FROM workspace WHERE id=?",new String[]{Long.toString(offset),args[0]})){
+                        if(!c.moveToFirst())throw new IllegalStateException("Workspace row not found");
+                        byte[] chunk=c.getBlob(0);
+                        if(chunk.length!=Math.min(65536,size-offset+1))throw new IllegalStateException("Workspace read was incomplete");
+                        bytes.write(chunk);offset+=chunk.length;
+                    }
+                }
+                String raw=StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString();
+                return new JSONObject().put("available",true).put("state",raw).put("modified",modified);
             }finally{sql.endTransaction();}
         }
-        /** Row 2: the workspace as it was before the most recent save. */
-        synchronized String[] previous(){
-            try(Cursor c=getReadableDatabase().rawQuery("SELECT state,modified FROM workspace WHERE id=2",null)){
-                if(!c.moveToFirst())return null;
-                return new String[]{c.getString(0),Long.toString(c.getLong(1))};
+        private boolean rowEquals(SQLiteDatabase sql,int id,String expected){
+            String key=Integer.toString(id);
+            try(Cursor c=expected==null?sql.rawQuery("SELECT NOT EXISTS(SELECT 1 FROM workspace WHERE id=?)",new String[]{key}):
+                    sql.rawQuery("SELECT EXISTS(SELECT 1 FROM workspace WHERE id=? AND state=?)",new String[]{key,expected})){
+                return c.moveToFirst()&&c.getInt(0)==1;
             }
         }
-        /**
-         * Restores row 2 into row 1 in one transaction. The workspace being replaced is first
-         * copied into row 2, so the user can always come back to it.
-         */
-        synchronized boolean restorePrevious(String json){
+        synchronized void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive){
             SQLiteDatabase sql=getWritableDatabase();sql.beginTransaction();
             try{
-                sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
-                ContentValues v=new ContentValues();v.put("id",1);v.put("state",json);v.put("modified",System.currentTimeMillis());
-                sql.insertWithOnConflict("workspace",null,v,SQLiteDatabase.CONFLICT_REPLACE);
-                sql.setTransactionSuccessful();return true;
-            }catch(Exception e){Log.e("Forge","Restore previous workspace",e);return false;}
-            finally{sql.endTransaction();}
+                if(!rowEquals(sql,1,expectedCurrent)||(expectedPrevious!=null&&!rowEquals(sql,2,expectedPrevious)))
+                    throw new IllegalStateException("Saved data changed. Reopen Forge before trying again.");
+                // Explicit restores preserve both original raw rows and timestamps before
+                // any replacement. Any archive or write failure rolls back the entire swap.
+                long now=System.currentTimeMillis();
+                if(archive){
+                    sql.execSQL("CREATE TABLE IF NOT EXISTS workspace_recovery (saved_at INTEGER NOT NULL, row_id INTEGER NOT NULL, state TEXT NOT NULL, modified INTEGER NOT NULL)");
+                    sql.execSQL("INSERT INTO workspace_recovery SELECT ?,id,state,modified FROM workspace WHERE id IN (1,2)",new Object[]{now});
+                }else if(expectedCurrent==null&&!rowEquals(sql,2,null)){
+                    throw new IllegalStateException("A previous workspace is available. Restore it before saving.");
+                }
+                if(expectedCurrent!=null)
+                    sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
+                ContentValues v=new ContentValues();v.put("id",1);v.put("state",json);v.put("modified",now);
+                if(sql.insertWithOnConflict("workspace",null,v,SQLiteDatabase.CONFLICT_REPLACE)!=1)
+                    throw new IllegalStateException("The workspace was not written.");
+                if(!rowEquals(sql,1,json))throw new IllegalStateException("The restored workspace could not be verified.");
+                sql.setTransactionSuccessful();
+            }finally{sql.endTransaction();}
         }
     }
-    /** Workspace schema versions this build can persist: 1 (legacy) and 2 (recommendation decisions). */
-    private static final int MIN_STATE_VERSION=1, MAX_STATE_VERSION=2;
-    private static boolean supportedState(JSONObject state){
-        int version=state.optInt("version");
-        return version>=MIN_STATE_VERSION&&version<=MAX_STATE_VERSION;
+    private boolean supportedState(JSONObject state){
+        Object version=state.opt("version");return version instanceof Number&&((Number)version).doubleValue()==2;
     }
     public final class Bridge {
-        @JavascriptInterface public String loadState(){try{return db.load();}catch(Exception e){return "{\"storageError\":true}";}}
-        @JavascriptInterface public String saveState(String json){
-            // Legacy version 1 workspaces are still stored as-is; the WebView migrates them.
-            try {JSONObject check=new JSONObject(json);if(!supportedState(check))return "Unsupported state";db.save(json);return "ok";}
-            catch(Exception e){Log.e("Forge","SQLite save",e);return "SQLite error: "+e.getMessage();}
+        private String workspace(int id){
+            try{return db.row(id).toString();}
+            catch(Exception e){return "{\"available\":false,\"error\":\"The saved workspace could not be read.\"}";}
+        }
+        @JavascriptInterface public String workspaceCurrent(){return workspace(1);}
+        @JavascriptInterface public String saveState(String json,String expectedCurrent){
+            return persistWorkspace(json,expectedCurrent,null,false);
+        }
+        private String persistWorkspace(String json,String expectedCurrent,String expectedPrevious,boolean archive){
+            try{
+                if(!supportedState(new JSONObject(json)))return "Unsupported workspace version.";
+                db.persist(json,expectedCurrent,expectedPrevious,archive);return "ok";
+            }catch(IllegalStateException e){return e.getMessage();}
+            catch(Exception e){return "Workspace write failed. No restore was confirmed.";}
         }
         private boolean screenAwake;
         /** The WebView reports the desired state on every save; only changes touch the window. */
@@ -194,22 +227,13 @@ public class MainActivity extends Activity {
             }catch(Exception e){return "{}";}
         }
         @JavascriptInterface public void cancelTimer(String type){final String channel=RestTimerService.normalise(type);runOnUiThread(()->RestTimerService.cancel(MainActivity.this,false,channel));}
-        /** Inspect the previous workspace (SQLite row 2) without changing anything. */
-        @JavascriptInterface public String previousState(){
-            try{
-                String[] row=db.previous();JSONObject j=new JSONObject();
-                if(row==null){j.put("available",false);return j.toString();}
-                j.put("available",true);j.put("modified",Long.parseLong(row[1]));j.put("state",row[0]);return j.toString();
-            }catch(Exception e){Log.e("Forge","Previous workspace",e);try{return new JSONObject().put("available",false).put("error",String.valueOf(e.getMessage())).toString();}catch(Exception ignored){return "{\"available\":false}";}}
+        @JavascriptInterface public String previousState(){return workspace(2);}
+        @JavascriptInterface public String restorePrevious(String expectedPrevious,String json,String expectedCurrent){
+            if(expectedPrevious==null)return "No previous workspace was selected.";
+            return persistWorkspace(json,expectedCurrent,expectedPrevious,true);
         }
-        /** Restore it in one transaction, after the WebView validated the JSON. */
-        @JavascriptInterface public String restorePrevious(String json){
-            try{
-                JSONObject check=new JSONObject(json);
-                if(!supportedState(check))return "Unsupported state";
-                if(!db.restorePrevious(json))return "The previous workspace could not be restored.";
-                return "ok";
-            }catch(Exception e){Log.e("Forge","Restore previous",e);return "Restore failed: "+e.getMessage();}
+        @JavascriptInterface public String restoreBackup(String json,String expectedCurrent){
+            return persistWorkspace(json,expectedCurrent,null,true);
         }
         @JavascriptInterface public void testAlert(boolean sound,boolean vibrate){runOnUiThread(()->TimerSignals.cue(MainActivity.this,sound,vibrate));}
         @JavascriptInterface public String permissions(){

@@ -7,7 +7,7 @@ const n=(id,min,max,integer=false)=>{
   const value=Number(el.value);if(!Number.isFinite(value)||value<min||value>max||(integer&&!Number.isInteger(value)))throw new Error('Use '+(integer?'a whole number':'a number')+' from '+min+' to '+max+'.');return value;
 };
 let audio, wakeLock, requestingWake=false;
-const wantsScreenAwake=()=>!!(A.s().session&&A.s().settings.keepAwake);
+const wantsScreenAwake=()=>!!(A.s()?.session&&A.s().settings.keepAwake);
 A.screenAwake=async()=>{
   const keep=wantsScreenAwake();
   if(A.Store.native){
@@ -33,7 +33,7 @@ A.scheduleTimer=()=>{
   if(A.Store.native)root.Native.startTimer(Math.round(timer.deadline),timer.kind,label,s.settings.sound,s.settings.vibrate,'rest');
   else enableAudio();
 };
-A.cancelTimer=()=>{if(A.Store.native)root.Native.cancelTimer('rest');if(A.s().session)A.s().session.timer=null;};
+A.cancelTimer=()=>{if(A.Store.native)root.Native.cancelTimer('rest');if(A.s()?.session)A.s().session.timer=null;};
 /* Work timer = the timed exercise itself. It never shares state with the rest timer. */
 A.scheduleWorkTimer=()=>{
   const s=A.s(),timer=s.session?.workTimer;if(!timer)return;
@@ -42,7 +42,7 @@ A.scheduleWorkTimer=()=>{
   if(A.Store.native)root.Native.startTimer(Math.round(timer.deadline),'work',label,s.settings.sound,s.settings.vibrate,'work');
   else enableAudio();
 };
-A.cancelWorkTimer=()=>{if(A.Store.native)root.Native.cancelTimer('work');if(A.s().session)A.s().session.workTimer=null;};
+A.cancelWorkTimer=()=>{if(A.Store.native)root.Native.cancelTimer('work');if(A.s()?.session)A.s().session.workTimer=null;};
 const workElapsed=timer=>Math.max(0,Math.min(timer.total,Math.round((Math.min(Date.now(),timer.deadline)-(timer.deadline-timer.total*1000))/1000)));
 A.finishWorkTimer=options=>{
   const s=A.s();if(!s.session?.workTimer)return null;
@@ -53,7 +53,7 @@ A.finishWorkTimer=options=>{
   return result;
 };
 A.captureLog=(strict=false)=>{
-  const sess=A.s().session,rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec||!$('log-reps'))return;
+  const sess=A.s()?.session,rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec||!$('log-reps'))return;
   if(strict){rec.reps=n('log-reps',0,3600,true);rec.weight=n('log-weight',0,1000);}
   else{const rr=Number($('log-reps').value),ww=Number($('log-weight').value);if(Number.isInteger(rr)&&rr>=0&&rr<=3600)rec.reps=rr;if(Number.isFinite(ww)&&ww>=0&&ww<=1000)rec.weight=ww;}
   rec.note=$('log-note')?.value.slice(0,2000)||'';
@@ -68,7 +68,7 @@ A.refreshPlanned=()=>{if(A.ui.planned&&!A.s().session)A.ui.planned=E.plan(A.s(),
 const syncReminders=()=>{if(A.Store.native)root.Native.setReminders(JSON.stringify(A.s().settings.reminders));};
 const refreshActiveTimer=()=>{if(A.s().session?.timer)A.scheduleTimer();};
 const confirmPending=()=>{
-  const sess=A.s().session,rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec)return;
+  const sess=A.s()?.session,rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec)return;
   A.captureLog(true);rec.confirmed=true;rec.failed=rec.failed||(!rec.warmup&&rec.reps<rec.min);sess.pendingLogId=null;
 };
 const commitActual=()=>{
@@ -94,45 +94,43 @@ const applyTargetToSession=(id,weight,reps,manual)=>{
 A.importData=text=>{
   try{
     if(text.length>64*1024*1024)throw new Error('Backup is larger than the 64 MB safety limit.');
-    const imported=JSON.parse(text);E.migrate(imported);E.validate(imported);
-    A.dialog('restore','Restore this workspace?',`<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>${imported.exercises.length}</strong></div><div class="summary-line"><span>Saved sessions</span><strong>${imported.sessions.length}</strong></div><div class="summary-line"><span>Body weight entries</span><strong>${imported.bodyweights.length}</strong></div><div class="summary-line"><span>Active workout</span><strong>${imported.session?'Yes · will resume':'No'}</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data ${I('upload','sm')}</button>`,{imported});
+    const imported=A.Store.decode(text);
+    A.dialog('restore','Restore this workspace?',`<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>${imported.exercises.length}</strong></div><div class="summary-line"><span>Saved sessions</span><strong>${imported.sessions.length}</strong></div><div class="summary-line"><span>Body weight entries</span><strong>${imported.bodyweights.length}</strong></div><div class="summary-line"><span>Active workout</span><strong>${imported.session?'Yes · will resume':'No'}</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data ${I('upload','sm')}</button>`,{text});
   }catch(e){A.toast('Restore rejected: '+e.message,7000);}
 };
-// Restoring the previous workspace is validated before anything is written, and the
-// current workspace is preserved as the new recovery copy first.
-A.restorePreviousWorkspace=text=>{
-  const parsed=JSON.parse(text);
-  E.migrate(parsed);
-  E.validate(parsed);
-  A.captureLog();
-  // Storage is swapped first: if it fails, nothing local has changed yet and the
-  // running timers are left alone.
-  A.Store.restorePrevious(text);
-  A.cancelTimer();A.cancelWorkTimer();
-  A.Store.state=E.clone(parsed);
-  if(!A.Store.state.session)A.Store.state.session=null;
-  A.ui.planned=null;A.ui.lastCommitted=null;A.ui.progressExercise=A.Store.state.exercises[0]?.id||'bench-press';
-  const session=A.Store.state.session;
-  if(session){
-    if(session.timer&&session.timer.deadline<=Date.now())session.timer=null;
-    if(session.workTimer&&session.workTimer.deadline<=Date.now())session.workTimer=null;
-  }
-  // The restored JSON is already stored by restorePrevious(); saving here would overwrite
-  // the copy of the workspace we just preserved, so only the timers are re-armed.
-  syncReminders();if(session?.timer)A.scheduleTimer();if(session?.workTimer)A.scheduleWorkTimer();
-  A.screenAwake();A.render();
-  return A.Store.state;
+// Storage is written and verified before mutating UI or timer state. Never save again
+// here: that would rotate out the workspace we just protected.
+const afterRestore=restored=>{
+  A.ui.planned=null;A.ui.lastCommitted=null;A.ui.reviewed=false;A.ui.progressExercise=restored.exercises[0].id;
+  A.close();A.navigate(restored.session?'session':'today');
+  try{
+    if(A.Store.native){root.Native.cancelTimer('rest');root.Native.cancelTimer('work');}
+    syncReminders();
+    if(restored.session?.timer?.deadline>Date.now())A.scheduleTimer();
+    if(restored.session?.workTimer?.deadline>Date.now())A.scheduleWorkTimer();
+    A.screenAwake();
+  }catch(e){return false;}
+  return true;
+};
+const restore=(text,which)=>{
+  let restored;
+  try{restored=A.Store.restore(text,which);}
+  catch(e){A.toast('Recovery failed: '+e.message,9000);return;}
+  const timersReady=afterRestore(restored);
+  A.toast('Workspace restored and saved.'+(timersReady?' Existing saved rows were preserved.':' Reopen Forge to reconnect the native timers.'),7000);
+};
+const exportText=(text,name)=>{
+  if(A.Store.native){root.Native.exportBackup(text,name);A.toast('Choose where to save your backup.');}
+  else{const url=URL.createObjectURL(new Blob([text],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);A.toast('JSON backup exported.');}
 };
 const actions={
   'nav':d=>{A.captureLog();A.save();A.navigate(d.route);},
   'recover-previous':()=>A.openRecovery(),
-  'recover-confirm':()=>{
-    const data=A.ui.modal.data;
-    try{
-      const restored=A.restorePreviousWorkspace(data.text);
-      A.close();A.navigate(restored.session?'session':'today');
-      A.toast('Previous workspace restored. The workspace you were using is kept as the new recovery copy.',7000);
-    }catch(e){A.toast('Recovery failed: '+e.message+' Your current workspace is unchanged.',9000);}
+  'recover-confirm':()=>restore(A.ui.modal.data.text,'previous'),
+  'raw-workspace':d=>{
+    const text=A.Store.readRaw(d.row);
+    if(text===null){A.toast('No saved '+d.row+' workspace was found.');return;}
+    exportText(text,'forge-raw-'+d.row+'-'+E.localDate()+'.json');
   },
   'close-modal':()=>{if(A.ui.modal?.type==='review')A.ui.reviewed=true;A.close();},
   'preview-info':()=>A.previewInfo(),
@@ -373,26 +371,21 @@ const actions={
   'alarm-permission':()=>{if(!A.Store.native){A.previewInfo();return;}root.Native.requestExactAlarms();},
   'test-alert':()=>{A.alert();A.toast('Completion alert tested. Check media / alarm volume if silent.');},
   'export':()=>{
-    A.captureLog();A.save();const json=JSON.stringify({...E.clone(A.s()),exportedAt:new Date().toISOString()},null,2),name='forge-backup-'+E.localDate()+'.json';
-    if(A.Store.native){root.Native.exportBackup(json,name);A.toast('Choose where to save your backup.');}
-    else{const url=URL.createObjectURL(new Blob([json],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);A.toast('JSON backup exported.');}
+    A.captureLog();A.save();
+    exportText(JSON.stringify({...E.clone(A.s()),exportedAt:new Date().toISOString()},null,2),'forge-backup-'+E.localDate()+'.json');
   },
   'import':()=>{if(A.Store.native)root.Native.importBackup();else $('backup-file').click();},
-  'restore-confirm':()=>{
-    const imported=E.clone(A.ui.modal.data.imported);A.cancelTimer();A.Store.state=imported;A.ui.planned=null;A.ui.lastCommitted=null;A.ui.progressExercise=imported.exercises[0].id;
-    if(imported.session?.timer&&imported.session.timer.deadline<=Date.now())imported.session.timer=null;
-    if(imported.session){if(!imported.session.workTimer||imported.session.workTimer.deadline<=Date.now())imported.session.workTimer=null;}
-    A.save();syncReminders();if(imported.session?.timer)A.scheduleTimer();if(imported.session?.workTimer)A.scheduleWorkTimer();A.close();A.navigate(imported.session?'session':'today');A.toast('Workspace restored. All data stays on this device.');
-  }
+  'restore-confirm':()=>restore(A.ui.modal.data.text,'backup')
 };
 A.actions=actions;
 document.addEventListener('click',event=>{
   const target=event.target.closest('[data-action]');if(!target||target.disabled)return;
-  const action=actions[target.dataset.action];if(!action)return;event.preventDefault();
+  const key=target.dataset.action,action=actions[key];if(!action)return;event.preventDefault();
+  if(A.Store.error&&!['import','recover-previous','recover-confirm','restore-confirm','close-modal','raw-workspace'].includes(key))return;
   try{action(target.dataset,event,target);}catch(e){A.toast(e.message,5000);console.warn('Forge:',e.message);}
 });
 document.addEventListener('change',event=>{
-  const el=event.target,s=A.s();try{
+  const el=event.target,s=A.s();if(A.Store.error&&el.id!=='backup-file')return;try{
     if(el.id==='time-budget'){const v=el.value===''?null:Number(el.value);if(v!==null&&(!Number.isFinite(v)||v<5||v>240))throw new Error('Time budget: 5–240 minutes, or leave blank.');s.settings.budget=v;A.ui.planned=null;A.save();A.render();}
     if(el.id==='progress-exercise'){A.ui.progressExercise=el.value;A.render();}
     if(el.id==='preview-block'){A.ui.previewBlock=el.value;A.render();}
@@ -410,10 +403,11 @@ document.addEventListener('change',event=>{
   }catch(e){A.toast(e.message,6000);}
 });
 document.addEventListener('input',event=>{
+  if(A.Store.error)return;
   const el=event.target;
   if(el.id==='exercise-search'){const caret=el.selectionStart;A.ui.search=el.value;A.render();$('exercise-search')?.focus();$('exercise-search')?.setSelectionRange(caret,caret);}
   if(['log-reps','log-weight','log-note','log-failed'].includes(el.id)){A.captureLog();A.save();}
-  if(el.id==='finish-note'&&A.s().session){A.s().session.note=el.value.slice(0,5000);A.save();}
+  if(el.id==='finish-note'&&A.s()?.session){A.s().session.note=el.value.slice(0,5000);A.save();}
 });
 document.addEventListener('keydown',event=>{
   if(!A.ui.modal)return;
@@ -424,11 +418,11 @@ document.addEventListener('keydown',event=>{
   }
 });
 const expire=()=>{
-  if(!A.s().session?.timer)return;A.captureLog();A.s().session.timer=null;A.save();if(!A.Store.native)A.alert();A.render();A.toast(A.s().session.queue.length?'Rest complete. Your next set is ready.':'Final rest complete. Confirm and COMMIT.',2200);
+  if(!A.s()?.session?.timer)return;A.captureLog();A.s().session.timer=null;A.save();if(!A.Store.native)A.alert();A.render();A.toast(A.s()?.session.queue.length?'Rest complete. Your next set is ready.':'Final rest complete. Confirm and COMMIT.',2200);
 };
 // Work countdown reached zero: log the ACTUAL hold duration, then start the normal rest.
 const expireWork=complete=>{
-  const s=A.s(),timer=s.session?.workTimer;if(!timer)return false;
+  const s=A.s(),timer=s?.session?.workTimer;if(!timer)return false;
   // A native delivery (or an expired stored deadline) means the full hold was completed.
   const result=E.finishWork(s,complete?{elapsed:timer.total,at:Date.now()}:{at:Date.now()});
   if(!result)return false;
@@ -439,7 +433,7 @@ const expireWork=complete=>{
   return true;
 };
 setInterval(()=>{
-  const session=A.s().session;if(!session)return;
+  const session=A.s()?.session;if(!session)return;
   const work=session.workTimer;
   if(work){
     const remaining=Math.max(0,Math.ceil((work.deadline-Date.now())/1000));
@@ -456,7 +450,7 @@ setInterval(()=>{
   if(timer.deadline<=Date.now())expire();
 },250);
 A.syncNativeTimer=(text=null)=>{
-  if(!A.Store.native||!root.Native.timerState)return;
+  if(A.Store.error||!A.Store.native||!root.Native.timerState)return;
   try{
     const status=JSON.parse(text||root.Native.timerState()),s=A.s();
     const t=s.session?.timer;
@@ -468,19 +462,21 @@ A.syncNativeTimer=(text=null)=>{
   }catch(e){}
 };
 root.onNativeTimerState=text=>A.syncNativeTimer(text);
-root.onNativeTimerFinished=deadline=>{const t=A.s().session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500)expire();};
-root.onNativeTimerCancelled=deadline=>{const t=A.s().session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500){A.captureLog();A.s().session.timer=null;A.save();A.render();}};
-root.onNativeWorkFinished=deadline=>{const w=A.s().session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500)expireWork(true);};
-root.onNativeWorkCancelled=deadline=>{const s=A.s(),w=s.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500){s.session.workTimer=null;A.save();A.render();}};
+root.onNativeTimerFinished=deadline=>{const t=A.s()?.session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500)expire();};
+root.onNativeTimerCancelled=deadline=>{const t=A.s()?.session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500){A.captureLog();A.s().session.timer=null;A.save();A.render();}};
+root.onNativeWorkFinished=deadline=>{const w=A.s()?.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500)expireWork(true);};
+root.onNativeWorkCancelled=deadline=>{const s=A.s(),w=s?.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500){s.session.workTimer=null;A.save();A.render();}};
 root.onNativeImport=text=>A.importData(text);
 root.onNativeMessage=text=>A.toast(text,5000);
 root.onNativePermissions=()=>{if(A.ui.route==='settings'&&!A.ui.modal)A.render();};
 // The activity resumed: re-assert the wake flag and reconcile any native timer that
 // finished while the WebView was paused.
-root.onNativeResume=()=>{A.screenAwake();A.syncNativeTimer();};
-root.onNativeBack=()=>{if(A.ui.modal){A.close();return true;}if(A.ui.route!=='today'&&!A.s().session){A.navigate('today');return true;}if(A.ui.route!=='session'&&A.s().session){A.navigate('session');return true;}return false;};
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){A.screenAwake();if(A.s().session?.timer&&A.s().session.timer.deadline<=Date.now())expire();}else{A.captureLog();A.save();}});
-A.render();A.screenAwake();if(A.Store.native)syncReminders();
+root.onNativeResume=()=>{if(A.Store.error)return;A.screenAwake();A.syncNativeTimer();};
+root.onNativeBack=()=>{if(A.ui.modal){A.close();return true;}if(A.Store.error)return false;if(A.ui.route!=='today'&&!A.s()?.session){A.navigate('today');return true;}if(A.ui.route!=='session'&&A.s()?.session){A.navigate('session');return true;}return false;};
+document.addEventListener('visibilitychange',()=>{if(A.Store.error)return;if(document.visibilityState==='visible'){A.screenAwake();if(A.s()?.session?.timer&&A.s()?.session.timer.deadline<=Date.now())expire();}else{A.captureLog();A.save();}});
+A.render();
+if(A.Store.error)return;
+A.screenAwake();if(A.Store.native)syncReminders();
 if(A.s().session){
   A.syncNativeTimer();
   if(A.s().session.timer){if(A.s().session.timer.deadline<=Date.now())A.s().session.timer=null;else A.scheduleTimer();}
@@ -493,6 +489,6 @@ if(A.s().session){
   if(!workResumed)A.toast('Workout resumed. Your last set is safe.',4000);
   A.render();
 }
-if(!A.Store.error)A.save();
-if(A.Store.error)A.dialog('storage-error','A storage file needs attention.',`<p class="intro">Your saved state could not be read: ${h(A.Store.error)}. Restore a valid JSON backup in Settings. The app has not overwritten the unreadable state; continuing and making changes creates a new state.</p>`,`<button class="btn ghost" data-action="import">Restore a backup</button><button class="btn primary" data-action="close-modal">Continue with a fresh workspace</button>`);
+// A load is not a user edit. Do not rotate recovery rows on startup.
+if(A.Store.isNew)A.save();
 })(window);

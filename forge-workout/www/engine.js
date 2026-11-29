@@ -103,7 +103,7 @@ function adoptDecision(prev,q){
   if(!same)return q; // a materially different proposal is a new decision
   // Same proposal: keep the decision and the timestamps that say when the user made it.
   // Recalculation must not move a deferral or a rejection forward in time.
-  const out={...q,decision:prev.decision,decidedAt:prev.decidedAt??null};
+  const out={...q,decision:prev.decision,accepted:prev.decision==='accepted',decidedAt:prev.decidedAt??null};
   // createdAt answers "when did this proposal first appear?", so adoption keeps the
   // original moment instead of restamping it with the recalculation time. A genuinely new
   // proposal never reaches this function, so it still gets a fresh createdAt.
@@ -545,24 +545,25 @@ function streak(s){
   let d=new Date();d.setHours(12,0,0,0);if(!days.has(localDate(d)))d.setDate(d.getDate()-1);
   let count=0;while(days.has(localDate(d))){count++;d.setDate(d.getDate()-1);}return count;
 }
-/* Schema: version 2 adds persistent recommendation decisions (decision, sourceSessionId,
-   signature, timestamps). Version 1 backups are migrated in place, never rejected:
-   an old accepted:true becomes accepted; accepted:false becomes pending (unreviewed),
-   never rejected. Decisions and source session IDs survive the round trip. */
-function migrate(s,now=Date.now()){
-  if(!s||typeof s!=='object')return s;
-  const stored=s.suggestions;
-  if(stored&&!Array.isArray(stored))for(const [id,q] of Object.entries(stored)){
+/* Only migrate a recognized legacy schema. The recommendation's legacy accepted flag
+   is authoritative. Keep historical/unknown fields, including an unrecognized sessionId. */
+const sessionIdentifier=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(id);
+function migrate(s){
+  if(!s||s.version!==1)return s;
+  for(const [id,q] of Object.entries(s.suggestions||{})){
     if(!q||typeof q!=='object')continue;
-    const normalized=normalizeSuggestion(q);
-    if(q.decision&&DECISIONS.includes(q.decision))normalized.decision=q.decision;
-    else normalized.decision=q.accepted===true?'accepted':'pending';
-    if(typeof normalized.sourceSessionId!=='string'){
-      // Version 1 records carry the generating session in sessionId.
-      normalized.sourceSessionId=typeof q.sessionId==='string'?q.sessionId:null;
+    const source= sessionIdentifier(q.sourceSessionId)?q.sourceSessionId:sessionIdentifier(q.sessionId)?q.sessionId:null;
+    const normalized={...q,decision:q.accepted===true?'accepted':'pending',sourceSessionId:source,
+      decidedAt:Number.isFinite(q.decidedAt)&&q.decidedAt>=0&&q.decidedAt<=1e14?q.decidedAt:null};
+    // These were not schema-1 fields. Preserve values we cannot interpret alongside
+    // the original names rather than allowing them to invalidate an otherwise valid v1.
+    for(const f of ['decision','sourceSessionId','decidedAt','signature','createdAt','deferredAt','rejectedAt','manualOverrideAt']){
+      if(f==='signature'&&q[f]!==undefined&&typeof q[f]!=='string')delete normalized[f];
+      if(['createdAt','deferredAt','rejectedAt','manualOverrideAt'].includes(f)&&q[f]!=null&&(!Number.isFinite(q[f])||q[f]<0||q[f]>1e14))delete normalized[f];
+      if(q[f]!==undefined&&normalized[f]!==q[f])normalized['legacyRecommendationFields']={...normalized.legacyRecommendationFields,[f]:q[f]};
     }
-    if(!normalized.acceptedAt)normalized.acceptedAt=normalized.decision==='accepted'?normalized.decidedAt??null:null;
-    stored[id]=normalized;
+    if(!normalized.acceptedAt)normalized.acceptedAt=normalized.decision==='accepted'?normalized.decidedAt:null;
+    s.suggestions[id]=normalized;
   }
   s.version=2;return s;
 }
@@ -595,7 +596,7 @@ function validate(s){
     if(s.version===2){
       if(!DECISIONS.includes(q.decision))fail('progression decision');
       if(q.accepted!==(q.decision==='accepted'))fail('progression decision flag');
-      if(q.sourceSessionId!==null&&q.sourceSessionId!==undefined&&(typeof q.sourceSessionId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(q.sourceSessionId)))fail('progression source');
+      if(q.sourceSessionId!==null&&q.sourceSessionId!==undefined&&(!sessionIdentifier(q.sourceSessionId)))fail('progression source');
       if(q.signature!==undefined&&typeof q.signature!=='string')fail('progression signature');
       for(const f of ['createdAt','decidedAt','deferredAt','rejectedAt','manualOverrideAt'])if(q[f]!==null&&q[f]!==undefined&&!finite(q[f],0,1e14))fail('progression timestamps');
     }

@@ -1,51 +1,112 @@
 (function(root){
 'use strict';
-const native=typeof root.Native!=='undefined';
-const store={native,error:null,state:null};
-const CURRENT='forge.workout.v1',PREVIOUS='forge.workout.v1.previous';
-try{
-  const raw=native?root.Native.loadState():localStorage.getItem(CURRENT);
-  if(raw){
-    const parsed=JSON.parse(raw);
-    // Version 1 workspaces are migrated in place (old accepted:true -> accepted,
-    // old accepted:false -> pending), so a restart never loses decisions or data.
-    if(parsed&&parsed.version===1)root.ForgeEngine.migrate(parsed);
-    root.ForgeEngine.validate(parsed);store.state=parsed;
+const native=typeof root.Native!=='undefined', E=root.ForgeEngine;
+const store={native,error:null,errorCode:null,state:null};
+const CURRENT='forge.workout.v1',PREVIOUS=CURRENT+'.previous';
+let baseline=null, original=null;
+const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
+const current=()=>{
+  if(!native)return localStorage.getItem(CURRENT);
+  const row=JSON.parse(root.Native.workspaceCurrent());
+  if(row.error)fail('storage_read','The database could not be read.');
+  return row.available?row.state:null;
+};
+store.decode=text=>{
+  let parsed;
+  try{parsed=JSON.parse(text);}catch(e){fail('invalid_json','The stored text is not valid JSON (it may be damaged or truncated).');}
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))fail('invalid_workspace','The JSON is not a workspace object.');
+  if(parsed.version!==1&&parsed.version!==2)fail('unsupported_version','Unsupported version. Use a Forge build that supports this workspace format.');
+  // Decode into a separate object. Only absence is normalized; explicit invalid values
+  // still fail validation. Do not infer a manual override or alter any target values.
+  if(!Object.prototype.hasOwnProperty.call(parsed,'session'))parsed.session=null;
+  if(parsed.version===2&&parsed.suggestions&&typeof parsed.suggestions==='object'&&!Array.isArray(parsed.suggestions)){
+    // Earlier v2 builds could copy a decision without updating its legacy mirror.
+    // The decision is authoritative. Leave an invalid decision/flag type for validation.
+    for(const q of Object.values(parsed.suggestions)){
+      if(q&&E.DECISIONS.includes(q.decision)&&typeof q.accepted==='boolean')q.accepted=q.decision==='accepted';
+    }
   }
-}catch(e){store.error=e.message;}
-if(!store.state)store.state=root.ForgeSeed.createState();
-// The browser preview keeps the same "previous workspace" recovery copy the APK keeps in
-// SQLite row 2, so both storage backends expose the identical recovery contract.
-const keepPrevious=raw=>{
-  if(raw===null||raw===undefined||raw==='')return;
-  try{localStorage.setItem(PREVIOUS,raw);localStorage.setItem(PREVIOUS+'.modified',String(Date.now()));}catch(e){}
+  try{E.validate(parsed);}catch(e){fail('invalid_records',e.message.startsWith('Invalid backup:')?e.message:'Invalid workspace record.');}
+  if(parsed.version===1){
+    try{E.migrate(parsed);E.validate(parsed);}
+    catch(e){fail('migration_failed','The version 1 workspace could not be upgraded safely.');}
+  }
+  return parsed;
 };
-store.save=function(){
-  store.state.updatedAt=Date.now();
-  const raw=JSON.stringify(store.state);
-  if(native){const result=root.Native.saveState(raw);if(result!=='ok')throw new Error(result||'SQLite save failed');}
-  else{keepPrevious(localStorage.getItem(CURRENT));localStorage.setItem(CURRENT,raw);}
+store.previous=()=>{
+  try{
+    if(native){
+      const info=JSON.parse(root.Native.previousState());
+      return {available:!!info.available,modified:Number(info.modified)||null,text:info.state,error:info.error||null};
+    }
+    const text=localStorage.getItem(PREVIOUS);
+    return {available:text!==null,modified:Number(localStorage.getItem(PREVIOUS+'.modified'))||null,text,error:null};
+  }catch(e){return {available:false,text:null,modified:null,error:'The previous workspace could not be read.'};}
 };
-store.previous=function(){
-  if(native){
-    try{
-      const info=JSON.parse(root.Native.previousState()||'{}');
-      return {available:!!info.available,modified:Number(info.modified)||null,text:typeof info.state==='string'?info.state:'',error:info.error||null};
-    }catch(e){return {available:false,modified:null,text:'',error:e.message};}
+store.readRaw=which=>{
+  if(which==='current')return current();
+  const info=store.previous();
+  if(info.error)fail('storage_read',info.error);
+  return info.available?info.text:null;
+};
+try{
+  original=current();
+  if(original!==null){
+    store.state=store.decode(original);
+    baseline=JSON.stringify(store.state);
+  }else{
+    const previous=store.previous();
+    if(previous.error)fail('storage_read','Forge could not check for a previous workspace.');
+    if(previous.available)fail('missing_current','The current workspace is missing, but a previous copy exists.');
+    store.state=root.ForgeSeed.createState();store.isNew=true;
+  }
+}catch(e){store.state=null;store.error=e.code?e.message:'Saved data could not be read.';store.errorCode=e.code||'storage_read';}
+
+const rotateBrowser=(old,next,archive)=>{
+  const previous=localStorage.getItem(PREVIOUS),modified=localStorage.getItem(PREVIOUS+'.modified');
+  if(archive){
+    // Keep the originals under a unique key before attempting any replacement.
+    const safety=JSON.stringify({current:old,previous,previousModified:modified});
+    localStorage.setItem(CURRENT+'.safety.'+E.uid(),safety);
   }
   try{
-    const raw=localStorage.getItem(PREVIOUS);
-    const modified=Number(localStorage.getItem(PREVIOUS+'.modified'))||null;
-    return raw?{available:true,modified,text:raw,error:null}:{available:false,modified:null,text:'',error:null};
-  }catch(e){return {available:false,modified:null,text:'',error:e.message};}
+    if(old!==null){localStorage.setItem(PREVIOUS,old);localStorage.setItem(PREVIOUS+'.modified',String(Date.now()));}
+    localStorage.setItem(CURRENT,next);
+  }
+  catch(e){
+    if(previous===null)localStorage.removeItem(PREVIOUS);else localStorage.setItem(PREVIOUS,previous);
+    if(modified===null)localStorage.removeItem(PREVIOUS+'.modified');else localStorage.setItem(PREVIOUS+'.modified',modified);
+    throw e;
+  }
 };
-// The current workspace becomes the new recovery copy before the previous one is restored.
-store.restorePrevious=function(text){
-  if(native){const result=root.Native.restorePrevious(text);if(result!=='ok')throw new Error(result||'The recovery copy could not be restored.');return true;}
-  const current=localStorage.getItem(CURRENT);
-  keepPrevious(current);
-  localStorage.setItem(CURRENT,text);
+const checked=result=>{if(result!=='ok')throw new Error(result||'The workspace was not persisted.');};
+store.save=function(){
+  if(store.error||!store.state)fail('workspace_locked','Saved data is locked for recovery.');
+  if(JSON.stringify(store.state)===baseline)return false;
+  E.validate(store.state);
+  const next={...store.state,updatedAt:Date.now()},raw=JSON.stringify(next);
+  if(native)checked(root.Native.saveState(raw,original));
+  else{
+    if(current()!==original)fail('workspace_changed','The saved workspace changed. Reload Forge before editing.');
+    rotateBrowser(original,raw,false);
+  }
+  store.isNew=false;original=raw;store.state.updatedAt=next.updatedAt;baseline=raw;
   return true;
+};
+store.restore=function(text,which){
+  const next=store.decode(text);next.updatedAt=Date.now();
+  const raw=JSON.stringify(next);
+  if(store.errorCode==='storage_read')fail('storage_read','Storage must be readable before it can be replaced safely.');
+  if(native){
+    checked(which==='previous'?root.Native.restorePrevious(text,raw,original):root.Native.restoreBackup(raw,original));
+  }else{
+    const old=current();
+    if(old!==original||(which==='previous'&&store.readRaw('previous')!==text))fail('workspace_changed','Saved data changed. Reopen the recovery dialog.');
+    rotateBrowser(old,raw,true);
+  }
+  // Switching the visible workspace is contingent on the storage operation succeeding.
+  store.isNew=false;store.state=next;store.error=null;store.errorCode=null;original=raw;baseline=raw;
+  return next;
 };
 store.permissions=function(){
   if(!native)return {notifications:false,exact:false,native:false};

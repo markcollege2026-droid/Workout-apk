@@ -270,7 +270,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (!prev) return q;
     const same = prev.signature === q.signature || prev.sourceSessionId === q.sourceSessionId && prev.kind === q.kind && prev.weight === q.weight && prev.reps === q.reps;
     if (!same) return q;
-    const out = __spreadProps(__spreadValues({}, q), { decision: prev.decision, decidedAt: (_a = prev.decidedAt) != null ? _a : null });
+    const out = __spreadProps(__spreadValues({}, q), { decision: prev.decision, accepted: prev.decision === "accepted", decidedAt: (_a = prev.decidedAt) != null ? _a : null });
     if (Number.isFinite(prev.createdAt)) out.createdAt = prev.createdAt;
     for (const f of ["deferredAt", "rejectedAt", "manualOverrideAt", "targetSnapshot"]) if (prev[f] !== void 0) out[f] = prev[f];
     if (prev.decision !== "rejected") delete out.rejectedAt;
@@ -859,20 +859,24 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     return count;
   }
-  function migrate(s, now = Date.now()) {
-    var _a;
-    if (!s || typeof s !== "object") return s;
-    const stored = s.suggestions;
-    if (stored && !Array.isArray(stored)) for (const [id, q] of Object.entries(stored)) {
+  const sessionIdentifier = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(id);
+  function migrate(s) {
+    if (!s || s.version !== 1) return s;
+    for (const [id, q] of Object.entries(s.suggestions || {})) {
       if (!q || typeof q !== "object") continue;
-      const normalized = normalizeSuggestion(q);
-      if (q.decision && DECISIONS.includes(q.decision)) normalized.decision = q.decision;
-      else normalized.decision = q.accepted === true ? "accepted" : "pending";
-      if (typeof normalized.sourceSessionId !== "string") {
-        normalized.sourceSessionId = typeof q.sessionId === "string" ? q.sessionId : null;
+      const source = sessionIdentifier(q.sourceSessionId) ? q.sourceSessionId : sessionIdentifier(q.sessionId) ? q.sessionId : null;
+      const normalized = __spreadProps(__spreadValues({}, q), {
+        decision: q.accepted === true ? "accepted" : "pending",
+        sourceSessionId: source,
+        decidedAt: Number.isFinite(q.decidedAt) && q.decidedAt >= 0 && q.decidedAt <= 1e14 ? q.decidedAt : null
+      });
+      for (const f of ["decision", "sourceSessionId", "decidedAt", "signature", "createdAt", "deferredAt", "rejectedAt", "manualOverrideAt"]) {
+        if (f === "signature" && q[f] !== void 0 && typeof q[f] !== "string") delete normalized[f];
+        if (["createdAt", "deferredAt", "rejectedAt", "manualOverrideAt"].includes(f) && q[f] != null && (!Number.isFinite(q[f]) || q[f] < 0 || q[f] > 1e14)) delete normalized[f];
+        if (q[f] !== void 0 && normalized[f] !== q[f]) normalized["legacyRecommendationFields"] = __spreadProps(__spreadValues({}, normalized.legacyRecommendationFields), { [f]: q[f] });
       }
-      if (!normalized.acceptedAt) normalized.acceptedAt = normalized.decision === "accepted" ? (_a = normalized.decidedAt) != null ? _a : null : null;
-      stored[id] = normalized;
+      if (!normalized.acceptedAt) normalized.acceptedAt = normalized.decision === "accepted" ? normalized.decidedAt : null;
+      s.suggestions[id] = normalized;
     }
     s.version = 2;
     return s;
@@ -911,7 +915,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       if (s.version === 2) {
         if (!DECISIONS.includes(q.decision)) fail("progression decision");
         if (q.accepted !== (q.decision === "accepted")) fail("progression decision flag");
-        if (q.sourceSessionId !== null && q.sourceSessionId !== void 0 && (typeof q.sourceSessionId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(q.sourceSessionId))) fail("progression source");
+        if (q.sourceSessionId !== null && q.sourceSessionId !== void 0 && !sessionIdentifier(q.sourceSessionId)) fail("progression source");
         if (q.signature !== void 0 && typeof q.signature !== "string") fail("progression signature");
         for (const f of ["createdAt", "decidedAt", "deferredAt", "rejectedAt", "manualOverrideAt"]) if (q[f] !== null && q[f] !== void 0 && !finite(q[f], 0, 1e14)) fail("progression timestamps");
       }
@@ -1002,67 +1006,142 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 })(typeof window !== "undefined" ? window : globalThis);
 (function(root) {
   "use strict";
-  const native = typeof root.Native !== "undefined";
-  const store = { native, error: null, state: null };
-  const CURRENT = "forge.workout.v1", PREVIOUS = "forge.workout.v1.previous";
-  try {
-    const raw = native ? root.Native.loadState() : localStorage.getItem(CURRENT);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.version === 1) root.ForgeEngine.migrate(parsed);
-      root.ForgeEngine.validate(parsed);
-      store.state = parsed;
-    }
-  } catch (e) {
-    store.error = e.message;
-  }
-  if (!store.state) store.state = root.ForgeSeed.createState();
-  const keepPrevious = (raw) => {
-    if (raw === null || raw === void 0 || raw === "") return;
+  const native = typeof root.Native !== "undefined", E = root.ForgeEngine;
+  const store = { native, error: null, errorCode: null, state: null };
+  const CURRENT = "forge.workout.v1", PREVIOUS = CURRENT + ".previous";
+  let baseline = null, original = null;
+  const fail = (code, message) => {
+    throw Object.assign(new Error(message), { code });
+  };
+  const current = () => {
+    if (!native) return localStorage.getItem(CURRENT);
+    const row = JSON.parse(root.Native.workspaceCurrent());
+    if (row.error) fail("storage_read", "The database could not be read.");
+    return row.available ? row.state : null;
+  };
+  store.decode = (text) => {
+    let parsed;
     try {
-      localStorage.setItem(PREVIOUS, raw);
-      localStorage.setItem(PREVIOUS + ".modified", String(Date.now()));
+      parsed = JSON.parse(text);
     } catch (e) {
+      fail("invalid_json", "The stored text is not valid JSON (it may be damaged or truncated).");
     }
-  };
-  store.save = function() {
-    store.state.updatedAt = Date.now();
-    const raw = JSON.stringify(store.state);
-    if (native) {
-      const result = root.Native.saveState(raw);
-      if (result !== "ok") throw new Error(result || "SQLite save failed");
-    } else {
-      keepPrevious(localStorage.getItem(CURRENT));
-      localStorage.setItem(CURRENT, raw);
-    }
-  };
-  store.previous = function() {
-    if (native) {
-      try {
-        const info = JSON.parse(root.Native.previousState() || "{}");
-        return { available: !!info.available, modified: Number(info.modified) || null, text: typeof info.state === "string" ? info.state : "", error: info.error || null };
-      } catch (e) {
-        return { available: false, modified: null, text: "", error: e.message };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("invalid_workspace", "The JSON is not a workspace object.");
+    if (parsed.version !== 1 && parsed.version !== 2) fail("unsupported_version", "Unsupported version. Use a Forge build that supports this workspace format.");
+    if (!Object.prototype.hasOwnProperty.call(parsed, "session")) parsed.session = null;
+    if (parsed.version === 2 && parsed.suggestions && typeof parsed.suggestions === "object" && !Array.isArray(parsed.suggestions)) {
+      for (const q of Object.values(parsed.suggestions)) {
+        if (q && E.DECISIONS.includes(q.decision) && typeof q.accepted === "boolean") q.accepted = q.decision === "accepted";
       }
     }
     try {
-      const raw = localStorage.getItem(PREVIOUS);
-      const modified = Number(localStorage.getItem(PREVIOUS + ".modified")) || null;
-      return raw ? { available: true, modified, text: raw, error: null } : { available: false, modified: null, text: "", error: null };
+      E.validate(parsed);
     } catch (e) {
-      return { available: false, modified: null, text: "", error: e.message };
+      fail("invalid_records", e.message.startsWith("Invalid backup:") ? e.message : "Invalid workspace record.");
+    }
+    if (parsed.version === 1) {
+      try {
+        E.migrate(parsed);
+        E.validate(parsed);
+      } catch (e) {
+        fail("migration_failed", "The version 1 workspace could not be upgraded safely.");
+      }
+    }
+    return parsed;
+  };
+  store.previous = () => {
+    try {
+      if (native) {
+        const info = JSON.parse(root.Native.previousState());
+        return { available: !!info.available, modified: Number(info.modified) || null, text: info.state, error: info.error || null };
+      }
+      const text = localStorage.getItem(PREVIOUS);
+      return { available: text !== null, modified: Number(localStorage.getItem(PREVIOUS + ".modified")) || null, text, error: null };
+    } catch (e) {
+      return { available: false, text: null, modified: null, error: "The previous workspace could not be read." };
     }
   };
-  store.restorePrevious = function(text) {
-    if (native) {
-      const result = root.Native.restorePrevious(text);
-      if (result !== "ok") throw new Error(result || "The recovery copy could not be restored.");
-      return true;
+  store.readRaw = (which) => {
+    if (which === "current") return current();
+    const info = store.previous();
+    if (info.error) fail("storage_read", info.error);
+    return info.available ? info.text : null;
+  };
+  try {
+    original = current();
+    if (original !== null) {
+      store.state = store.decode(original);
+      baseline = JSON.stringify(store.state);
+    } else {
+      const previous = store.previous();
+      if (previous.error) fail("storage_read", "Forge could not check for a previous workspace.");
+      if (previous.available) fail("missing_current", "The current workspace is missing, but a previous copy exists.");
+      store.state = root.ForgeSeed.createState();
+      store.isNew = true;
     }
-    const current = localStorage.getItem(CURRENT);
-    keepPrevious(current);
-    localStorage.setItem(CURRENT, text);
+  } catch (e) {
+    store.state = null;
+    store.error = e.code ? e.message : "Saved data could not be read.";
+    store.errorCode = e.code || "storage_read";
+  }
+  const rotateBrowser = (old, next, archive) => {
+    const previous = localStorage.getItem(PREVIOUS), modified = localStorage.getItem(PREVIOUS + ".modified");
+    if (archive) {
+      const safety = JSON.stringify({ current: old, previous, previousModified: modified });
+      localStorage.setItem(CURRENT + ".safety." + E.uid(), safety);
+    }
+    try {
+      if (old !== null) {
+        localStorage.setItem(PREVIOUS, old);
+        localStorage.setItem(PREVIOUS + ".modified", String(Date.now()));
+      }
+      localStorage.setItem(CURRENT, next);
+    } catch (e) {
+      if (previous === null) localStorage.removeItem(PREVIOUS);
+      else localStorage.setItem(PREVIOUS, previous);
+      if (modified === null) localStorage.removeItem(PREVIOUS + ".modified");
+      else localStorage.setItem(PREVIOUS + ".modified", modified);
+      throw e;
+    }
+  };
+  const checked = (result) => {
+    if (result !== "ok") throw new Error(result || "The workspace was not persisted.");
+  };
+  store.save = function() {
+    if (store.error || !store.state) fail("workspace_locked", "Saved data is locked for recovery.");
+    if (JSON.stringify(store.state) === baseline) return false;
+    E.validate(store.state);
+    const next = __spreadProps(__spreadValues({}, store.state), { updatedAt: Date.now() }), raw = JSON.stringify(next);
+    if (native) checked(root.Native.saveState(raw, original));
+    else {
+      if (current() !== original) fail("workspace_changed", "The saved workspace changed. Reload Forge before editing.");
+      rotateBrowser(original, raw, false);
+    }
+    store.isNew = false;
+    original = raw;
+    store.state.updatedAt = next.updatedAt;
+    baseline = raw;
     return true;
+  };
+  store.restore = function(text, which) {
+    const next = store.decode(text);
+    next.updatedAt = Date.now();
+    const raw = JSON.stringify(next);
+    if (store.errorCode === "storage_read") fail("storage_read", "Storage must be readable before it can be replaced safely.");
+    if (native) {
+      checked(which === "previous" ? root.Native.restorePrevious(text, raw, original) : root.Native.restoreBackup(raw, original));
+    } else {
+      const old = current();
+      if (old !== original || which === "previous" && store.readRaw("previous") !== text) fail("workspace_changed", "Saved data changed. Reopen the recovery dialog.");
+      rotateBrowser(old, raw, true);
+    }
+    store.isNew = false;
+    store.state = next;
+    store.error = null;
+    store.errorCode = null;
+    original = raw;
+    baseline = raw;
+    return next;
   };
   store.permissions = function() {
     if (!native) return { notifications: false, exact: false, native: false };
@@ -1076,6 +1155,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 })(window);
 (function(root) {
   "use strict";
+  var _a;
   const E = root.ForgeEngine, Store = root.ForgeStore, Seed = root.ForgeSeed;
   const paths = {
     home: "M3 10.5 12 3l9 7.5M5 9v11h5v-6h4v6h5V9",
@@ -1118,7 +1198,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     shoulders: "M5 19v-8l-2-3 4-4h3m4 0h3l4 4-2 3v8M8 4l4 5 4-5M8 12h8m-4-3v10",
     grip: "M5 13V8a2 2 0 0 1 4 0v6-9a2 2 0 0 1 4 0v9-7a2 2 0 0 1 4 0v7-4a2 2 0 0 1 4 0v7c0 4-4 6-8 6-5 0-7-2-9-5l-2-4a2 2 0 0 1 3-2l3 3"
   };
-  const A = { E, Store, Seed, pages: {}, ui: { route: Store.state.session ? "session" : "today", planned: null, libraryBlock: "all", search: "", showSubs: false, showArchived: false, progressExercise: "bench-press", chartMode: "weight", previewBlock: "all", calendar: /* @__PURE__ */ new Date(), historyDate: null, modal: null, lastCommitted: null, reviewed: false }, s: () => Store.state };
+  const A = { E, Store, Seed, pages: {}, ui: { route: ((_a = Store.state) == null ? void 0 : _a.session) ? "session" : "today", planned: null, libraryBlock: "all", search: "", showSubs: false, showArchived: false, progressExercise: "bench-press", chartMode: "weight", previewBlock: "all", calendar: /* @__PURE__ */ new Date(), historyDate: null, modal: null, lastCommitted: null, reviewed: false }, s: () => Store.state };
   A.escape = (v) => String(v != null ? v : "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   A.icon = (name, cls = "") => '<svg class="icon '.concat(cls, '" viewBox="0 0 24 24" aria-hidden="true"><path d="').concat(paths[name] || paths.workout, '"/></svg>');
   A.kg = (v) => v === null || v === void 0 ? "—" : Number(v).toLocaleString(void 0, { maximumFractionDigits: 2 });
@@ -1170,10 +1250,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     toastTimeout = setTimeout(() => t.classList.remove("show"), ms);
   };
   A.save = () => {
-    var _a;
+    var _a2;
     try {
       Store.save();
-      (_a = A.screenAwake) == null ? void 0 : _a.call(A);
+      (_a2 = A.screenAwake) == null ? void 0 : _a2.call(A);
     } catch (e) {
       A.toast("Could not save: " + e.message + ". Export a backup now.", 9e3);
       console.error(e);
@@ -1187,29 +1267,33 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     return out.join(" ");
   };
   A.dialog = (type, title, body, footer = "", data = {}, wide = false) => {
-    var _a;
+    var _a2;
     A.lastFocus = document.activeElement;
     A.ui.modal = { type, data };
     document.getElementById("modal-root").innerHTML = '<div class="modal-shade"><section class="modal '.concat(wide ? "wide" : "", '" role="dialog" aria-modal="true" aria-labelledby="modal-title"><header class="modal-header"><h2 id="modal-title">').concat(title, '</h2><button class="icon-btn" data-action="close-modal" aria-label="Close dialog">').concat(A.icon("close"), '</button></header><div class="modal-body">').concat(body, "</div>").concat(footer ? '<footer class="modal-footer">'.concat(footer, "</footer>") : "", "</section></div>");
     document.body.style.overflow = "hidden";
-    (_a = document.querySelector(".modal-header button")) == null ? void 0 : _a.focus();
+    (_a2 = document.querySelector(".modal-header button")) == null ? void 0 : _a2.focus();
   };
   A.close = () => {
-    var _a, _b;
+    var _a2, _b;
     document.getElementById("modal-root").innerHTML = "";
     A.ui.modal = null;
     document.body.style.overflow = "";
-    (_b = (_a = A.lastFocus) == null ? void 0 : _a.focus) == null ? void 0 : _b.call(_a);
+    (_b = (_a2 = A.lastFocus) == null ? void 0 : _a2.focus) == null ? void 0 : _b.call(_a2);
   };
   const navs = [["today", "home", "Overview"], ["session", "workout", "Workout"], ["progress", "chart", "Progress"], ["history", "history", "History"], ["library", "library", "Exercises"], ["settings", "settings", "Settings"]];
   A.render = () => {
-    var _a;
+    var _a2;
     const s = A.s();
     const route = A.ui.route;
+    if (Store.error) {
+      document.getElementById("app").innerHTML = '<main class="content"><section class="card"><h1>Saved workspace needs attention</h1><p class="notice" role="alert">'.concat(A.escape(Store.error), '</p><p>Training is locked to protect your saved data. Forge has not created a new workspace. Save the raw files before trying a restore.</p><div class="flex gap-sm" style="flex-wrap:wrap"><button class="btn primary" data-action="recover-previous">Inspect previous workspace</button><button class="btn ghost" data-action="raw-workspace" data-row="current">Export raw current</button><button class="btn ghost" data-action="raw-workspace" data-row="previous">Export raw previous</button><button class="btn ghost" data-action="import">Import a known-good backup</button></div></section></main>');
+      return;
+    }
     const nav = navs.map(([id, ico, label]) => '<button class="nav-item '.concat(route === id ? "active" : "", '" data-action="nav" data-route="').concat(id, '">').concat(A.icon(ico), "<span>").concat(label, "</span>").concat(id === "session" && s.session ? '<span class="nav-dot"></span>' : "", "</button>")).join("");
     const bottom = navs.map(([id, ico, label]) => '<button class="'.concat(route === id ? "active" : "", '" data-action="nav" data-route="').concat(id, '" aria-label="').concat(label, '">').concat(A.icon(ico), "<span>").concat(id === "today" ? "Today" : id === "session" ? "Train" : id === "library" ? "Library" : label, "</span>").concat(id === "session" && s.session ? '<i class="nav-dot"></i>' : "", "</button>")).join("");
     const page = A.pages[route] ? A.pages[route]() : "";
-    document.getElementById("app").innerHTML = '<div class="shell"><aside class="sidebar"><div class="brand"><img src="assets/icon.svg" alt=""><span class="wordmark">FORGE</span><span class="version">01</span></div><div class="nav-caption">YOUR TRAINING</div><nav aria-label="Main navigation">'.concat(nav, '</nav><div class="sidebar-bottom"><div class="privacy-card">').concat(A.icon("shield"), '<h4>Your progress. Yours only.</h4><p>No accounts. No cloud. Just you,<br>getting a little stronger.</p></div><div class="profile"><div class="avatar">YOU</div><div class="grow"><strong>Personal workspace</strong><small>All weights in kilograms</small></div>').concat(A.icon("settings", "sm"), '</div></div></aside><main class="workspace"><header class="topbar"><div class="breadcrumbs"><span class="mobile-brand hidden"><img src="assets/icon.svg" alt="">FORGE</span><span class="crumb-part">Your training</span><span class="crumb-part soft">/</span><b class="crumb-part">').concat((_a = navs.find((x) => x[0] === route)) == null ? void 0 : _a[2], '</b></div><div class="top-actions"><span class="local-status"><i class="dot"></i>On this device</span>').concat(!Store.native ? '<button class="preview-pill" data-action="preview-info">BROWSER PREVIEW</button>' : "", '<span class="date-label">').concat(A.date(Date.now(), { day: "numeric", month: "short", year: "numeric" }), '</span></div></header><div class="content">').concat(page, '<div class="footer-note">').concat(A.icon("shield", "sm"), ' Fully offline. No accounts, ads, or analytics.</div></div></main><nav class="bottom-nav" aria-label="Main navigation">').concat(bottom, "</nav>").concat(s.session && route !== "session" ? '<button class="floating-timer" data-action="nav" data-route="session">'.concat(A.icon(s.session.timer ? "timer" : "workout"), '<span>Workout in progress</span><b id="floating-timer-text">').concat(s.session.timer ? A.time((s.session.timer.deadline - Date.now()) / 1e3) : "Resume", "</b></button>") : "", "</div>");
+    document.getElementById("app").innerHTML = '<div class="shell"><aside class="sidebar"><div class="brand"><img src="assets/icon.svg" alt=""><span class="wordmark">FORGE</span><span class="version">01</span></div><div class="nav-caption">YOUR TRAINING</div><nav aria-label="Main navigation">'.concat(nav, '</nav><div class="sidebar-bottom"><div class="privacy-card">').concat(A.icon("shield"), '<h4>Your progress. Yours only.</h4><p>No accounts. No cloud. Just you,<br>getting a little stronger.</p></div><div class="profile"><div class="avatar">YOU</div><div class="grow"><strong>Personal workspace</strong><small>All weights in kilograms</small></div>').concat(A.icon("settings", "sm"), '</div></div></aside><main class="workspace"><header class="topbar"><div class="breadcrumbs"><span class="mobile-brand hidden"><img src="assets/icon.svg" alt="">FORGE</span><span class="crumb-part">Your training</span><span class="crumb-part soft">/</span><b class="crumb-part">').concat((_a2 = navs.find((x) => x[0] === route)) == null ? void 0 : _a2[2], '</b></div><div class="top-actions"><span class="local-status"><i class="dot"></i>On this device</span>').concat(!Store.native ? '<button class="preview-pill" data-action="preview-info">BROWSER PREVIEW</button>' : "", '<span class="date-label">').concat(A.date(Date.now(), { day: "numeric", month: "short", year: "numeric" }), '</span></div></header><div class="content">').concat(page, '<div class="footer-note">').concat(A.icon("shield", "sm"), ' Fully offline. No accounts, ads, or analytics.</div></div></main><nav class="bottom-nav" aria-label="Main navigation">').concat(bottom, "</nav>").concat(s.session && route !== "session" ? '<button class="floating-timer" data-action="nav" data-route="session">'.concat(A.icon(s.session.timer ? "timer" : "workout"), '<span>Workout in progress</span><b id="floating-timer-text">').concat(s.session.timer ? A.time((s.session.timer.deadline - Date.now()) / 1e3) : "Resume", "</b></button>") : "", "</div>");
   };
   A.navigate = (route) => {
     A.ui.route = route;
@@ -1395,18 +1479,17 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     let parsed = null, problem = null;
     try {
-      parsed = JSON.parse(info.text);
-      E.validate(parsed);
+      parsed = A.Store.decode(info.text);
     } catch (e) {
       problem = e.message;
     }
     const when = info.modified ? A.fullDate(info.modified) + " at " + new Date(info.modified).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "time unknown";
     if (problem) {
-      A.dialog("recovery", "That recovery copy is not usable.", '<p class="intro">Saved '.concat(h(when), '. It failed validation, so it cannot be restored:</p><div class="notice">').concat(h(problem), '</div><p class="form-hint">Your current workspace has not been touched. Use Export JSON to keep a healthy copy.</p>'), '<button class="btn primary" data-action="close-modal">Keep my current data '.concat(I("check", "sm"), "</button>"));
+      A.dialog("recovery", "That recovery copy is not usable.", '<p class="intro">Saved '.concat(h(when), '. It failed validation, so it cannot be restored:</p><div class="notice">').concat(h(problem), '</div><p class="form-hint">Your current workspace has not been touched. In recovery mode, you can export both original rows for inspection.</p>'), '<button class="btn primary" data-action="close-modal">Keep my current data '.concat(I("check", "sm"), "</button>"));
       return;
     }
     const manual = Object.values(parsed.targets || {}).filter((t) => t && t.manual === true).length;
-    A.dialog("recovery", "Restore the previous workspace?", '<div class="notice info" style="margin-bottom:16px">'.concat(I("clock", "sm"), " Saved ").concat(h(when), " · ").concat(h(parsed.updatedAt ? A.date(parsed.updatedAt) : "unknown date"), '</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>').concat(parsed.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(parsed.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(parsed.bodyweights.length, '</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>').concat(manual, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(parsed.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing and stays on this device. The workspace you are using now becomes the new recovery copy, so you can come back to it.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace '.concat(I("undo", "sm"), "</button>"), { text: info.text }, true);
+    A.dialog("recovery", "Restore the previous workspace?", '<div class="notice info" style="margin-bottom:16px">'.concat(I("clock", "sm"), " Saved ").concat(h(when), " · ").concat(h(parsed.updatedAt ? A.date(parsed.updatedAt) : "unknown date"), '</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>').concat(parsed.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(parsed.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(parsed.bodyweights.length, '</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>').concat(manual, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(parsed.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing and stays on this device. Forge preserves both original rows before replacing the current workspace.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace '.concat(I("undo", "sm"), "</button>"), { text: info.text }, true);
   };
   A.openExercise = (id = null) => {
     var _a;
@@ -1469,7 +1552,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     return value;
   };
   let audio, wakeLock, requestingWake = false;
-  const wantsScreenAwake = () => !!(A.s().session && A.s().settings.keepAwake);
+  const wantsScreenAwake = () => {
+    var _a2;
+    return !!(((_a2 = A.s()) == null ? void 0 : _a2.session) && A.s().settings.keepAwake);
+  };
   A.screenAwake = async () => {
     const keep = wantsScreenAwake();
     if (A.Store.native) {
@@ -1538,8 +1624,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     else enableAudio();
   };
   A.cancelTimer = () => {
+    var _a2;
     if (A.Store.native) root.Native.cancelTimer("rest");
-    if (A.s().session) A.s().session.timer = null;
+    if ((_a2 = A.s()) == null ? void 0 : _a2.session) A.s().session.timer = null;
   };
   A.scheduleWorkTimer = () => {
     var _a2;
@@ -1551,8 +1638,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     else enableAudio();
   };
   A.cancelWorkTimer = () => {
+    var _a2;
     if (A.Store.native) root.Native.cancelTimer("work");
-    if (A.s().session) A.s().session.workTimer = null;
+    if ((_a2 = A.s()) == null ? void 0 : _a2.session) A.s().session.workTimer = null;
   };
   const workElapsed = (timer) => Math.max(0, Math.min(timer.total, Math.round((Math.min(Date.now(), timer.deadline) - (timer.deadline - timer.total * 1e3)) / 1e3)));
   A.finishWorkTimer = (options) => {
@@ -1570,8 +1658,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     return result;
   };
   A.captureLog = (strict = false) => {
-    var _a2;
-    const sess = A.s().session, rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
+    var _a2, _b;
+    const sess = (_a2 = A.s()) == null ? void 0 : _a2.session, rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
     if (!rec || !$("log-reps")) return;
     if (strict) {
       rec.reps = n("log-reps", 0, 3600, true);
@@ -1581,7 +1669,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       if (Number.isInteger(rr) && rr >= 0 && rr <= 3600) rec.reps = rr;
       if (Number.isFinite(ww) && ww >= 0 && ww <= 1e3) rec.weight = ww;
     }
-    rec.note = ((_a2 = $("log-note")) == null ? void 0 : _a2.value.slice(0, 2e3)) || "";
+    rec.note = ((_b = $("log-note")) == null ? void 0 : _b.value.slice(0, 2e3)) || "";
     if ($("log-failed")) rec.failed = $("log-failed").checked;
   };
   A.buildPlan = () => {
@@ -1604,7 +1692,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if ((_a2 = A.s().session) == null ? void 0 : _a2.timer) A.scheduleTimer();
   };
   const confirmPending = () => {
-    const sess = A.s().session, rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
+    var _a2;
+    const sess = (_a2 = A.s()) == null ? void 0 : _a2.session, rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
     if (!rec) return;
     A.captureLog(true);
     rec.confirmed = true;
@@ -1647,39 +1736,59 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   A.importData = (text) => {
     try {
       if (text.length > 64 * 1024 * 1024) throw new Error("Backup is larger than the 64 MB safety limit.");
-      const imported = JSON.parse(text);
-      E.migrate(imported);
-      E.validate(imported);
-      A.dialog("restore", "Restore this workspace?", '<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>'.concat(imported.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(imported.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(imported.bodyweights.length, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(imported.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data '.concat(I("upload", "sm"), "</button>"), { imported });
+      const imported = A.Store.decode(text);
+      A.dialog("restore", "Restore this workspace?", '<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>'.concat(imported.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(imported.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(imported.bodyweights.length, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(imported.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data '.concat(I("upload", "sm"), "</button>"), { text });
     } catch (e) {
       A.toast("Restore rejected: " + e.message, 7e3);
     }
   };
-  A.restorePreviousWorkspace = (text) => {
-    var _a2;
-    const parsed = JSON.parse(text);
-    E.migrate(parsed);
-    E.validate(parsed);
-    A.captureLog();
-    A.Store.restorePrevious(text);
-    A.cancelTimer();
-    A.cancelWorkTimer();
-    A.Store.state = E.clone(parsed);
-    if (!A.Store.state.session) A.Store.state.session = null;
+  const afterRestore = (restored) => {
+    var _a2, _b, _c, _d;
     A.ui.planned = null;
     A.ui.lastCommitted = null;
-    A.ui.progressExercise = ((_a2 = A.Store.state.exercises[0]) == null ? void 0 : _a2.id) || "bench-press";
-    const session = A.Store.state.session;
-    if (session) {
-      if (session.timer && session.timer.deadline <= Date.now()) session.timer = null;
-      if (session.workTimer && session.workTimer.deadline <= Date.now()) session.workTimer = null;
+    A.ui.reviewed = false;
+    A.ui.progressExercise = restored.exercises[0].id;
+    A.close();
+    A.navigate(restored.session ? "session" : "today");
+    try {
+      if (A.Store.native) {
+        root.Native.cancelTimer("rest");
+        root.Native.cancelTimer("work");
+      }
+      syncReminders();
+      if (((_b = (_a2 = restored.session) == null ? void 0 : _a2.timer) == null ? void 0 : _b.deadline) > Date.now()) A.scheduleTimer();
+      if (((_d = (_c = restored.session) == null ? void 0 : _c.workTimer) == null ? void 0 : _d.deadline) > Date.now()) A.scheduleWorkTimer();
+      A.screenAwake();
+    } catch (e) {
+      return false;
     }
-    syncReminders();
-    if (session == null ? void 0 : session.timer) A.scheduleTimer();
-    if (session == null ? void 0 : session.workTimer) A.scheduleWorkTimer();
-    A.screenAwake();
-    A.render();
-    return A.Store.state;
+    return true;
+  };
+  const restore = (text, which) => {
+    let restored;
+    try {
+      restored = A.Store.restore(text, which);
+    } catch (e) {
+      A.toast("Recovery failed: " + e.message, 9e3);
+      return;
+    }
+    const timersReady = afterRestore(restored);
+    A.toast("Workspace restored and saved." + (timersReady ? " Existing saved rows were preserved." : " Reopen Forge to reconnect the native timers."), 7e3);
+  };
+  const exportText = (text, name) => {
+    if (A.Store.native) {
+      root.Native.exportBackup(text, name);
+      A.toast("Choose where to save your backup.");
+    } else {
+      const url = URL.createObjectURL(new Blob([text], { type: "application/json" })), a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2e3);
+      A.toast("JSON backup exported.");
+    }
   };
   const actions = {
     "nav": (d) => {
@@ -1688,16 +1797,14 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.navigate(d.route);
     },
     "recover-previous": () => A.openRecovery(),
-    "recover-confirm": () => {
-      const data = A.ui.modal.data;
-      try {
-        const restored = A.restorePreviousWorkspace(data.text);
-        A.close();
-        A.navigate(restored.session ? "session" : "today");
-        A.toast("Previous workspace restored. The workspace you were using is kept as the new recovery copy.", 7e3);
-      } catch (e) {
-        A.toast("Recovery failed: " + e.message + " Your current workspace is unchanged.", 9e3);
+    "recover-confirm": () => restore(A.ui.modal.data.text, "previous"),
+    "raw-workspace": (d) => {
+      const text = A.Store.readRaw(d.row);
+      if (text === null) {
+        A.toast("No saved " + d.row + " workspace was found.");
+        return;
       }
+      exportText(text, "forge-raw-" + d.row + "-" + E.localDate() + ".json");
     },
     "close-modal": () => {
       var _a2;
@@ -2324,53 +2431,22 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     "export": () => {
       A.captureLog();
       A.save();
-      const json = JSON.stringify(__spreadProps(__spreadValues({}, E.clone(A.s())), { exportedAt: (/* @__PURE__ */ new Date()).toISOString() }), null, 2), name = "forge-backup-" + E.localDate() + ".json";
-      if (A.Store.native) {
-        root.Native.exportBackup(json, name);
-        A.toast("Choose where to save your backup.");
-      } else {
-        const url = URL.createObjectURL(new Blob([json], { type: "application/json" })), a = document.createElement("a");
-        a.href = url;
-        a.download = name;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 2e3);
-        A.toast("JSON backup exported.");
-      }
+      exportText(JSON.stringify(__spreadProps(__spreadValues({}, E.clone(A.s())), { exportedAt: (/* @__PURE__ */ new Date()).toISOString() }), null, 2), "forge-backup-" + E.localDate() + ".json");
     },
     "import": () => {
       if (A.Store.native) root.Native.importBackup();
       else $("backup-file").click();
     },
-    "restore-confirm": () => {
-      var _a2, _b, _c;
-      const imported = E.clone(A.ui.modal.data.imported);
-      A.cancelTimer();
-      A.Store.state = imported;
-      A.ui.planned = null;
-      A.ui.lastCommitted = null;
-      A.ui.progressExercise = imported.exercises[0].id;
-      if (((_a2 = imported.session) == null ? void 0 : _a2.timer) && imported.session.timer.deadline <= Date.now()) imported.session.timer = null;
-      if (imported.session) {
-        if (!imported.session.workTimer || imported.session.workTimer.deadline <= Date.now()) imported.session.workTimer = null;
-      }
-      A.save();
-      syncReminders();
-      if ((_b = imported.session) == null ? void 0 : _b.timer) A.scheduleTimer();
-      if ((_c = imported.session) == null ? void 0 : _c.workTimer) A.scheduleWorkTimer();
-      A.close();
-      A.navigate(imported.session ? "session" : "today");
-      A.toast("Workspace restored. All data stays on this device.");
-    }
+    "restore-confirm": () => restore(A.ui.modal.data.text, "backup")
   };
   A.actions = actions;
   document.addEventListener("click", (event) => {
     const target = event.target.closest("[data-action]");
     if (!target || target.disabled) return;
-    const action = actions[target.dataset.action];
+    const key = target.dataset.action, action = actions[key];
     if (!action) return;
     event.preventDefault();
+    if (A.Store.error && !["import", "recover-previous", "recover-confirm", "restore-confirm", "close-modal", "raw-workspace"].includes(key)) return;
     try {
       action(target.dataset, event, target);
     } catch (e) {
@@ -2381,6 +2457,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   document.addEventListener("change", (event) => {
     var _a2;
     const el = event.target, s = A.s();
+    if (A.Store.error && el.id !== "backup-file") return;
     try {
       if (el.id === "time-budget") {
         const v = el.value === "" ? null : Number(el.value);
@@ -2436,7 +2513,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   });
   document.addEventListener("input", (event) => {
-    var _a2, _b;
+    var _a2, _b, _c;
+    if (A.Store.error) return;
     const el = event.target;
     if (el.id === "exercise-search") {
       const caret = el.selectionStart;
@@ -2449,7 +2527,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.captureLog();
       A.save();
     }
-    if (el.id === "finish-note" && A.s().session) {
+    if (el.id === "finish-note" && ((_c = A.s()) == null ? void 0 : _c.session)) {
       A.s().session.note = el.value.slice(0, 5e3);
       A.save();
     }
@@ -2473,18 +2551,18 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   });
   const expire = () => {
-    var _a2;
-    if (!((_a2 = A.s().session) == null ? void 0 : _a2.timer)) return;
+    var _a2, _b, _c;
+    if (!((_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer)) return;
     A.captureLog();
     A.s().session.timer = null;
     A.save();
     if (!A.Store.native) A.alert();
     A.render();
-    A.toast(A.s().session.queue.length ? "Rest complete. Your next set is ready." : "Final rest complete. Confirm and COMMIT.", 2200);
+    A.toast(((_c = A.s()) == null ? void 0 : _c.session.queue.length) ? "Rest complete. Your next set is ready." : "Final rest complete. Confirm and COMMIT.", 2200);
   };
   const expireWork = (complete) => {
     var _a2;
-    const s = A.s(), timer = (_a2 = s.session) == null ? void 0 : _a2.workTimer;
+    const s = A.s(), timer = (_a2 = s == null ? void 0 : s.session) == null ? void 0 : _a2.workTimer;
     if (!timer) return false;
     const result = E.finishWork(s, complete ? { elapsed: timer.total, at: Date.now() } : { at: Date.now() });
     if (!result) return false;
@@ -2497,7 +2575,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     return true;
   };
   setInterval(() => {
-    const session = A.s().session;
+    var _a2;
+    const session = (_a2 = A.s()) == null ? void 0 : _a2.session;
     if (!session) return;
     const work = session.workTimer;
     if (work) {
@@ -2517,7 +2596,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   }, 250);
   A.syncNativeTimer = (text = null) => {
     var _a2, _b;
-    if (!A.Store.native || !root.Native.timerState) return;
+    if (A.Store.error || !A.Store.native || !root.Native.timerState) return;
     try {
       const status = JSON.parse(text || root.Native.timerState()), s = A.s();
       const t = (_a2 = s.session) == null ? void 0 : _a2.timer;
@@ -2539,13 +2618,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   };
   root.onNativeTimerState = (text) => A.syncNativeTimer(text);
   root.onNativeTimerFinished = (deadline) => {
-    var _a2;
-    const t = (_a2 = A.s().session) == null ? void 0 : _a2.timer;
+    var _a2, _b;
+    const t = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer;
     if (t && Math.abs(t.deadline - Number(deadline)) < 500) expire();
   };
   root.onNativeTimerCancelled = (deadline) => {
-    var _a2;
-    const t = (_a2 = A.s().session) == null ? void 0 : _a2.timer;
+    var _a2, _b;
+    const t = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer;
     if (t && Math.abs(t.deadline - Number(deadline)) < 500) {
       A.captureLog();
       A.s().session.timer = null;
@@ -2554,13 +2633,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   };
   root.onNativeWorkFinished = (deadline) => {
-    var _a2;
-    const w = (_a2 = A.s().session) == null ? void 0 : _a2.workTimer;
+    var _a2, _b;
+    const w = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.workTimer;
     if (w && Math.abs(w.deadline - Number(deadline)) < 500) expireWork(true);
   };
   root.onNativeWorkCancelled = (deadline) => {
     var _a2;
-    const s = A.s(), w = (_a2 = s.session) == null ? void 0 : _a2.workTimer;
+    const s = A.s(), w = (_a2 = s == null ? void 0 : s.session) == null ? void 0 : _a2.workTimer;
     if (w && Math.abs(w.deadline - Number(deadline)) < 500) {
       s.session.workTimer = null;
       A.save();
@@ -2573,35 +2652,40 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (A.ui.route === "settings" && !A.ui.modal) A.render();
   };
   root.onNativeResume = () => {
+    if (A.Store.error) return;
     A.screenAwake();
     A.syncNativeTimer();
   };
   root.onNativeBack = () => {
+    var _a2, _b;
     if (A.ui.modal) {
       A.close();
       return true;
     }
-    if (A.ui.route !== "today" && !A.s().session) {
+    if (A.Store.error) return false;
+    if (A.ui.route !== "today" && !((_a2 = A.s()) == null ? void 0 : _a2.session)) {
       A.navigate("today");
       return true;
     }
-    if (A.ui.route !== "session" && A.s().session) {
+    if (A.ui.route !== "session" && ((_b = A.s()) == null ? void 0 : _b.session)) {
       A.navigate("session");
       return true;
     }
     return false;
   };
   document.addEventListener("visibilitychange", () => {
-    var _a2;
+    var _a2, _b, _c;
+    if (A.Store.error) return;
     if (document.visibilityState === "visible") {
       A.screenAwake();
-      if (((_a2 = A.s().session) == null ? void 0 : _a2.timer) && A.s().session.timer.deadline <= Date.now()) expire();
+      if (((_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer) && ((_c = A.s()) == null ? void 0 : _c.session.timer.deadline) <= Date.now()) expire();
     } else {
       A.captureLog();
       A.save();
     }
   });
   A.render();
+  if (A.Store.error) return;
   A.screenAwake();
   if (A.Store.native) syncReminders();
   if (A.s().session) {
@@ -2619,6 +2703,5 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (!workResumed) A.toast("Workout resumed. Your last set is safe.", 4e3);
     A.render();
   }
-  if (!A.Store.error) A.save();
-  if (A.Store.error) A.dialog("storage-error", "A storage file needs attention.", '<p class="intro">Your saved state could not be read: '.concat(h(A.Store.error), ". Restore a valid JSON backup in Settings. The app has not overwritten the unreadable state; continuing and making changes creates a new state.</p>"), '<button class="btn ghost" data-action="import">Restore a backup</button><button class="btn primary" data-action="close-modal">Continue with a fresh workspace</button>');
+  if (A.Store.isNew) A.save();
 })(window);

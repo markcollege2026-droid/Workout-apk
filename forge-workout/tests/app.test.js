@@ -13,9 +13,9 @@ const tick=(ms=0)=>new Promise(r=>setTimeout(r,ms));
 
 function nativeBridge(overrides={}){
   const calls=[];
-  let saved='';
+  let saved=null;
   const bridge={
-    loadState:()=>saved,
+    workspaceCurrent:()=>JSON.stringify({available:saved!==null,state:saved}),
     saveState:json=>{saved=json;calls.push(['save']);return 'ok';},
     keepScreenAwake:awake=>calls.push(['awake',!!awake]),
     setReminders:()=>calls.push(['reminders']),
@@ -29,18 +29,21 @@ function nativeBridge(overrides={}){
     exportBackup:()=>{},
     importBackup:()=>{},
     previousState:()=>JSON.stringify(bridge.__previous||{available:false}),
-    restorePrevious:json=>{bridge.__restored=[json,bridge.__current];bridge.__current=json;return 'ok';},
+    restorePrevious:(expected,json,current)=>{bridge.__restored=[json,current,expected];saved=json;return 'ok';},
+    restoreBackup:json=>{saved=json;return 'ok';},
     ...overrides
   };
   return {bridge,calls,get saved(){return saved;}};
 }
 
-function boot({native=null,storage=null}={}){
+function boot({native=null,storage=null,previous=null,configure=null}={}){
   const dom=new JSDOM(html,{url:'https://forge.test/',runScripts:'outside-only',pretendToBeVisual:true});
   const w=dom.window;
   w.scrollTo=()=>{};
-  if(storage)w.localStorage.setItem('forge.workout.v1',storage);
+  if(storage!==null)w.localStorage.setItem('forge.workout.v1',storage);
+  if(previous!==null)w.localStorage.setItem('forge.workout.v1.previous',previous);
   if(native)w.Native=native;
+  if(configure)configure(w);
   w.eval(bundle);
   return {dom,w,A:w.ForgeApp,E:w.ForgeEngine};
 }
@@ -402,7 +405,7 @@ test('a corrupt previous workspace is reported and the current workspace is unto
     w.localStorage.setItem('forge.workout.v1.previous.modified',String(Date.now()));
     A.actions['recover-previous']();
     assert.match(w.document.getElementById('modal-title').textContent,/not usable/);
-    assert.match(w.document.querySelector('.modal-body').textContent,/unsupported version/);
+    assert.match(w.document.querySelector('.modal-body').textContent,/unsupported version/i);
     assert.equal(w.document.querySelector('[data-action="recover-confirm"]'),null,'invalid data cannot be restored');
     assert.equal(A.s().settings.rest,90);
     assert.equal(JSON.parse(w.localStorage.getItem('forge.workout.v1')).settings.rest,90);
@@ -427,13 +430,132 @@ test('the native recovery path validates before calling the bridge',async()=>{
   }finally{shut(app);}
 });
 
-test('a storage read failure keeps the unreadable state instead of overwriting it',async()=>{
-  const app=boot({storage:'{"version":999}'});const {w,A}=app;
+const CURRENT='forge.workout.v1',PREVIOUS=CURRENT+'.previous';
+const seed=()=>require('../www/seed.js').createState();
+
+test('corrupt, empty and unsupported workspaces stay locked through lifecycle and save attempts',()=>{
+  for(const [raw,code] of [['{"version":', 'invalid_json'], ['', 'invalid_json'], ['{"version":999}','unsupported_version']]){
+    const old='previous raw data';
+    const app=boot({storage:raw,previous:old,configure:w=>Object.defineProperty(w.document,'visibilityState',{get:()=>'hidden'})});
+    const {w,A}=app;
+    try{
+      assert.equal(A.Store.errorCode,code);
+      assert.equal(A.s(),null,'never substitute an editable seed');
+      assert.match(w.document.querySelector('h1').textContent,/needs attention/);
+      assert(w.document.querySelector('[data-action="raw-workspace"]'));
+      assert.equal(w.document.querySelector('[data-action="nav"]'),null);
+      w.document.dispatchEvent(new w.Event('visibilitychange'));
+      w.onNativeResume();w.onNativeWorkCancelled('100');
+      assert.throws(()=>A.Store.save(),/locked/);
+      assert.equal(w.localStorage.getItem(CURRENT),raw);
+      assert.equal(w.localStorage.getItem(PREVIOUS),old);
+    }finally{shut(app);}
+  }
+});
+
+test('older valid workspaces migrate without rewriting either row; manual targets and unknown fields survive first edit',()=>{
+  const legacy={...seed(),version:1,futureMetadata:{kept:true}};
+  delete legacy.session;
+  legacy.targets['bench-press']={weight:127.375,reps:17,manual:true,overriddenAt:123456,extra:'preserve me'};
+  delete legacy.targets['hammer-curls'].manual;
+  delete legacy.exercises[0].equipmentTag;
+  legacy.suggestions['bench-press']={sessionId:'historic/nonstandard-id',exerciseId:'bench-press',weight:120,reps:17,kind:'hold',accepted:false,reason:'legacy',signature:{v1:true}};
+  const raw=JSON.stringify(legacy), old='previous raw data';
+  const app=boot({storage:raw,previous:old});const {w,A,E}=app;
   try{
-    assert(A.Store.error,'the load error is reported');
-    assert.match(w.document.getElementById('modal-title').textContent,/needs attention/);
-    assert.equal(w.localStorage.getItem('forge.workout.v1'),'{"version":999}','the unreadable state is untouched');
-    assert.equal(A.s().version,2,'the app still starts with a fresh in-memory workspace');
+    assert.equal(E.validate(legacy),true,'the older schema supported this record');
+    assert.equal(A.Store.error,null);
+    assert.equal(A.s().version,2);
+    assert.equal(A.s().session,null);
+    assert.equal(A.s().suggestions['bench-press'].sourceSessionId,null);
+    assert.equal(A.s().suggestions['bench-press'].sessionId,'historic/nonstandard-id');
+    assert.equal(A.s().suggestions['bench-press'].legacyRecommendationFields.signature.v1,true);
+    assert.equal(A.Store.save(),false,'no-op save cannot rotate the rows');
+    assert.equal(w.localStorage.getItem(CURRENT),raw);
+    assert.equal(w.localStorage.getItem(PREVIOUS),old);
+    A.s().settings.rest=123;A.Store.save();
+    const persisted=JSON.parse(w.localStorage.getItem(CURRENT));
+    assert.deepEqual(persisted.targets['bench-press'],legacy.targets['bench-press']);
+    assert.equal(persisted.targets['hammer-curls'].manual,undefined);
+    assert.deepEqual(persisted.futureMetadata,legacy.futureMetadata);
+    assert.equal(w.localStorage.getItem(PREVIOUS),raw);
+  }finally{shut(app);}
+});
+
+test('an inconsistent legacy decision flag no longer locks an otherwise valid v2 workspace',()=>{
+  const older=seed();older.targets['bench-press']={weight:222.25,reps:11,manual:true};
+  older.suggestions['bench-press']={exerciseId:'bench-press',kind:'hold',weight:222.25,reps:11,reason:'prior proposal',decision:'accepted',accepted:false};
+  const raw=JSON.stringify(older);
+  const app=boot({storage:raw});const {w,A,E}=app;
+  try{
+    assert.throws(()=>E.validate(older),/progression decision flag/,'the old strict check would reject this record');
+    assert.equal(A.Store.error,null);
+    assert.equal(A.s().suggestions['bench-press'].accepted,true);
+    assert.equal(A.s().targets['bench-press'].weight,222.25);
+    assert.equal(w.localStorage.getItem(CURRENT),raw,'opening the app does not rewrite the original');
+  }finally{shut(app);}
+});
+
+test('failed migration and invalid individual targets do not mutate the stored rows',()=>{
+  const app=boot();const {w,A,E}=app;
+  try{
+    const v1=JSON.stringify({...seed(),version:1});
+    const current=w.localStorage.getItem(CURRENT),previous=w.localStorage.getItem(PREVIOUS);
+    E.migrate=()=>{throw new Error('test injected migration failure');};
+    assert.throws(()=>A.Store.restore(v1,'backup'),{code:'migration_failed'});
+    const bad=seed();bad.targets['bench-press'].weight=-1;
+    assert.throws(()=>A.Store.restore(JSON.stringify(bad),'backup'),{code:'invalid_records'});
+    assert.equal(w.localStorage.getItem(CURRENT),current);
+    assert.equal(w.localStorage.getItem(PREVIOUS),previous);
+  }finally{shut(app);}
+});
+
+test('a missing current row with a previous row opens recovery, not a seeded workspace',()=>{
+  const previous=JSON.stringify(seed());
+  const app=boot({previous});const {w,A}=app;
+  try{
+    assert.equal(A.Store.errorCode,'missing_current');
+    assert.equal(w.localStorage.getItem(CURRENT),null);
+    A.actions['recover-previous']();A.actions['recover-confirm']();
+    assert.equal(A.Store.error,null);
+    assert.equal(w.localStorage.getItem(PREVIOUS),previous);
+    assert(w.localStorage.getItem(CURRENT));
+  }finally{shut(app);}
+});
+
+test('previous restore persists the evaluated migrated copy and keeps both originals before unlocking',()=>{
+  const legacy={...seed(),version:1};legacy.targets['bench-press']={weight:137.75,reps:12,manual:true};
+  const raw=JSON.stringify(legacy), broken='{"damaged":';
+  const app=boot({storage:broken,previous:raw});const {w,A}=app;
+  try{
+    A.actions['recover-previous']();A.actions['recover-confirm']();
+    assert.equal(A.Store.error,null);
+    assert.match(toast(w),/restored and saved/);
+    const stored=JSON.parse(w.localStorage.getItem(CURRENT));
+    assert.equal(stored.version,2);
+    assert.deepEqual(stored.targets['bench-press'],legacy.targets['bench-press']);
+    assert.equal(w.localStorage.getItem(PREVIOUS),broken);
+    const safety=Object.keys(w.localStorage).find(k=>k.startsWith(CURRENT+'.safety.'));
+    assert.equal(JSON.parse(w.localStorage.getItem(safety)).previous,raw);
+    assert.equal(JSON.parse(w.localStorage.getItem(safety)).current,broken);
+    A.Store.save();assert.equal(w.localStorage.getItem(PREVIOUS),broken);
+  }finally{shut(app);}
+});
+
+test('a stale or failed native restore does not report success or change the in-memory workspace',()=>{
+  const broken='{"broken":', previous=JSON.stringify(seed());
+  const bridge=nativeBridge({workspaceCurrent:()=>JSON.stringify({available:true,state:broken}),
+    previousState:()=>JSON.stringify({available:true,state:previous}),
+    restorePrevious:(expected,migrated,current)=>{
+      assert.equal(expected,previous);assert.equal(current,broken);assert.equal(JSON.parse(migrated).version,2);
+      return 'Saved data changed';
+    }}).bridge;
+  const app=boot({native:bridge});const {w,A}=app;
+  try{
+    A.actions['recover-previous']();A.actions['recover-confirm']();
+    assert.match(toast(w),/Recovery failed/);
+    assert.equal(A.s(),null);
+    assert.equal(A.Store.errorCode,'invalid_json');
   }finally{shut(app);}
 });
 

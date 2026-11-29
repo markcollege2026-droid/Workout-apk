@@ -31,7 +31,7 @@ const paths={
   shoulders:'M5 19v-8l-2-3 4-4h3m4 0h3l4 4-2 3v8M8 4l4 5 4-5M8 12h8m-4-3v10',
   grip:'M5 13V8a2 2 0 0 1 4 0v6-9a2 2 0 0 1 4 0v9-7a2 2 0 0 1 4 0v7-4a2 2 0 0 1 4 0v7c0 4-4 6-8 6-5 0-7-2-9-5l-2-4a2 2 0 0 1 3-2l3 3'
 };
-const A={E,Store,Seed,pages:{},ui:{route:Store.state.session?'session':'today',planned:null,libraryBlock:'all',search:'',showSubs:false,showArchived:false,progressExercise:'bench-press',chartMode:'weight',previewBlock:'all',calendar:new Date(),historyDate:null,modal:null,lastCommitted:null,reviewed:false},s:()=>Store.state};
+const A={E,Store,Seed,pages:{},ui:{route:Store.state?.session?'session':'today',planned:null,libraryBlock:'all',search:'',showSubs:false,showArchived:false,progressExercise:'bench-press',chartMode:'weight',previewBlock:'all',calendar:new Date(),historyDate:null,modal:null,lastCommitted:null,reviewed:false},s:()=>Store.state};
 A.escape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 A.icon=(name,cls='')=>`<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]||paths.workout}"/></svg>`;
 A.kg=v=>v===null||v===undefined?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:2});
@@ -86,6 +86,10 @@ A.close=()=>{document.getElementById('modal-root').innerHTML='';A.ui.modal=null;
 const navs=[['today','home','Overview'],['session','workout','Workout'],['progress','chart','Progress'],['history','history','History'],['library','library','Exercises'],['settings','settings','Settings']];
 A.render=()=>{
   const s=A.s();const route=A.ui.route;
+  if(Store.error){
+    document.getElementById('app').innerHTML=`<main class="content"><section class="card"><h1>Saved workspace needs attention</h1><p class="notice" role="alert">${A.escape(Store.error)}</p><p>Training is locked to protect your saved data. Forge has not created a new workspace. Save the raw files before trying a restore.</p><div class="flex gap-sm" style="flex-wrap:wrap"><button class="btn primary" data-action="recover-previous">Inspect previous workspace</button><button class="btn ghost" data-action="raw-workspace" data-row="current">Export raw current</button><button class="btn ghost" data-action="raw-workspace" data-row="previous">Export raw previous</button><button class="btn ghost" data-action="import">Import a known-good backup</button></div></section></main>`;
+    return;
+  }
   const nav=navs.map(([id,ico,label])=>`<button class="nav-item ${route===id?'active':''}" data-action="nav" data-route="${id}">${A.icon(ico)}<span>${label}</span>${id==='session'&&s.session?'<span class="nav-dot"></span>':''}</button>`).join('');
   const bottom=navs.map(([id,ico,label])=>`<button class="${route===id?'active':''}" data-action="nav" data-route="${id}" aria-label="${label}">${A.icon(ico)}<span>${id==='today'?'Today':id==='session'?'Train':id==='library'?'Library':label}</span>${id==='session'&&s.session?'<i class="nav-dot"></i>':''}</button>`).join('');
   const page=A.pages[route]?A.pages[route]():'';

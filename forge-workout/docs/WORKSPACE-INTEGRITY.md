@@ -1,0 +1,9 @@
+# Workspace integrity and recovery
+
+When Forge cannot decode the current workspace, it opens a recovery screen, not a sample workspace. Training and normal saves are disabled. Export the original current and previous JSON if readable, or inspect the previous workspace and restore it explicitly. A valid full JSON backup can also be imported. If Android cannot read SQLite at all (or the bytes are not UTF-8), use the standalone recovery exporter rather than replacing the database.
+
+This fixes the sequence in which Forge caught a read/validation error, created a seeded state, then saved it on a later lifecycle or UI event. A later save could rotate out the only raw copy. Startup and unchanged saves no longer rotate either row. A missing current row and an existing previous row also block fresh initialization.
+
+Parsing errors, unsupported schema versions, invalid records, failed migrations, and database errors are treated separately. A recognized v1 workspace is validated and migrated in memory: manually entered target values and optional/unknown properties are retained. Forge no longer mistakes an unconstrained v1 recommendation session ID for a v2 source ID, or lets a mismatched redundant v2 `accepted` flag override the authoritative `decision`. This does not prove that either defect caused a specific historical failure; proving that would require the original rejected payload or an exact validation error.
+
+On Android, an explicit restore checks that the selected/current raw rows still match, archives both old rows (and their timestamps) in `workspace_recovery`, then verifies the exact newly written row before committing the transaction. On the browser preview, Forge saves a separate local safety copy before replacement. Browser local storage is quota-limited and is not equivalent to SQLite transactions; a safety-copy failure prevents restore. Neither archive is an off-device backup. Do not uninstall or clear app data as a recovery step.
