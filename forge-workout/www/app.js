@@ -76,7 +76,10 @@ const commitActual=()=>{
   confirmPending();if($('finish-note'))sess.note=$('finish-note').value.slice(0,5000);
   A.cancelTimer();A.cancelWorkTimer();const done=E.finishSession(A.s());A.ui.lastCommitted=done.id;A.ui.planned=null;A.ui.reviewed=false;
   const first=done.records.find(r=>!r.warmup);if(first)A.ui.progressExercise=first.exerciseId;
-  A.save();A.screenAwake();A.navigate('progress');A.toast('COMMITTED. Every set is saved.');
+  A.save();A.screenAwake();
+  // Non-blocking automatic email backup: failure or offline status never fails workout commit.
+  try{A.Backup?.enqueueCommittedSession?.(A.s(),done);}catch(err){}
+  A.navigate('progress');A.toast('COMMITTED. Every set is saved.');
 };
 // Recalculation is the engine's job now: decisions survive history edits, progression
 // settings and equipment changes, and only a new qualifying performance reopens one.
@@ -411,6 +414,97 @@ const actions={
     else{const url=URL.createObjectURL(new Blob([json],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);A.toast('JSON backup exported.');}
   },
   'import':()=>{if(A.Store.native)root.Native.importBackup();else $('backup-file').click();},
+  'save-email-backup':()=>{
+    const enabled=!!$('email-backup-enabled')?.checked;
+    const includeHistory=!!$('email-backup-history')?.checked;
+    const recipient=$('email-backup-recipient')?.value||'';
+    const endpointUrl=$('email-backup-url')?.value||'';
+    const sharedToken=$('email-backup-token')?.value||'';
+    A.Backup.saveConfig({enabled,includeHistory,recipient,endpointUrl,sharedToken});
+    if($('email-backup-token'))$('email-backup-token').value='';
+    A.render();
+    A.toast(enabled?'Email target backup settings saved and active.':'Email target backup settings saved (auto-send is off).',5000);
+  },
+  'email-backup-test':()=>{
+    if($('email-backup-recipient')||$('email-backup-url')||$('email-backup-token')){
+      const cur=A.Backup.getStatus();
+      const recipient=$('email-backup-recipient')?.value??cur.recipient;
+      const endpointUrl=$('email-backup-url')?.value??cur.endpointUrl;
+      const sharedToken=$('email-backup-token')?.value||'';
+      const enabled=$('email-backup-enabled')?$('email-backup-enabled').checked:cur.enabled;
+      const includeHistory=$('email-backup-history')?$('email-backup-history').checked:cur.includeHistory;
+      if(recipient.trim()||endpointUrl.trim()||sharedToken.trim()){
+        A.Backup.saveConfig({enabled,includeHistory,recipient,endpointUrl,sharedToken});
+        if($('email-backup-token'))$('email-backup-token').value='';
+      }
+    }
+    A.toast('Sending test email…',3500);
+    Promise.resolve(A.Backup.sendTestEmail(A.s())).then(res=>{
+      if(res&&res.asyncNative)return;
+      A.render();
+      if(res&&res.ok)A.toast('Test email sent. Check your Gmail inbox.',5500);
+      else A.toast('Test email failed: '+(res?.error||'Unknown error'),7500);
+    }).catch(e=>A.toast('Test email failed: '+e.message,7500));
+  },
+  'email-backup-send-now':()=>{
+    if($('email-backup-recipient')||$('email-backup-url')||$('email-backup-token')){
+      const cur=A.Backup.getStatus();
+      const recipient=$('email-backup-recipient')?.value??cur.recipient;
+      const endpointUrl=$('email-backup-url')?.value??cur.endpointUrl;
+      const sharedToken=$('email-backup-token')?.value||'';
+      const enabled=$('email-backup-enabled')?$('email-backup-enabled').checked:cur.enabled;
+      const includeHistory=$('email-backup-history')?$('email-backup-history').checked:cur.includeHistory;
+      if(recipient.trim()||endpointUrl.trim()||sharedToken.trim()){
+        A.Backup.saveConfig({enabled,includeHistory,recipient,endpointUrl,sharedToken});
+        if($('email-backup-token'))$('email-backup-token').value='';
+      }
+    }
+    A.toast('Sending target backup…',3500);
+    Promise.resolve(A.Backup.sendBackupNow(A.s())).then(res=>{
+      if(res&&res.asyncNative)return;
+      A.render();
+      if(res&&res.ok)A.toast('Target backup emailed to your inbox.',5500);
+      else A.toast(res?.queuedOffline?res.error:'Email backup failed: '+(res?.error||'Unknown error'),7500);
+    }).catch(e=>A.toast('Email backup failed: '+e.message,7500));
+  },
+  'email-backup-retry':()=>{
+    A.toast('Retrying queued email backup(s)…',3500);
+    Promise.resolve(A.Backup.retryPending()).then(res=>{
+      if(res&&res.delegatedToNative)return;
+      A.render();
+      if(res&&res.ok)A.toast('Queued email backup(s) delivered.',5500);
+      else A.toast('Retry incomplete: '+(res?.error||'Still offline or rejected.'),7500);
+    }).catch(e=>A.toast('Retry failed: '+e.message,7500));
+  },
+  'email-backup-guide':()=>A.openEmailBackupGuide(),
+  'export-target-backup':()=>{
+    A.captureLog();A.save();
+    const status=A.Backup.getStatus();
+    const doc=A.BackupLib.buildTargetBackup(A.s(),{reason:'local-export',includeHistory:status.includeHistory});
+    const json=JSON.stringify(doc,null,2);
+    const name=A.BackupLib.buildBackupFilename(Date.now());
+    if(A.Store.native){root.Native.exportBackup(json,name);A.toast('Choose where to save your target backup.');}
+    else{const url=URL.createObjectURL(new Blob([json],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);A.toast('Target backup exported.');}
+  },
+  'import-target-backup':()=>{
+    if(A.Store.native&&typeof root.Native.importTargetBackup==='function')root.Native.importTargetBackup();
+    else $('target-backup-file').click();
+  },
+  'restore-targets-confirm':()=>{
+    try{
+      const doc=A.ui.modal.data.doc;
+      const applied=A.BackupLib.applyTargetBackup(A.s(),doc);
+      // replaceState saves current workspace to Previous workspace first and verifies persistence.
+      A.Store.replaceState(applied.state,{reason:'restore-target-backup'});
+      A.refreshPlanned();
+      A.close();
+      A.render();
+      const skipMsg=applied.skippedUnknownExercises.length?' ('+applied.skippedUnknownExercises.length+' unknown exercise(s) skipped)':'';
+      A.toast('Targets restored ('+applied.restoredManual+' manual, '+applied.restoredAutomatic+' automatic)'+skipMsg+'. Safety snapshot saved in Previous workspace.',7500);
+    }catch(e){
+      A.toast('Target restore failed: '+e.message+' Your current workspace is unchanged.',9000);
+    }
+  },
   'restore-confirm':()=>{
     try{
       const imported=E.clone(A.ui.modal.data.imported);
@@ -449,6 +543,7 @@ document.addEventListener('change',event=>{
     if(['log-reps','log-weight','log-note','log-failed'].includes(el.id)){A.captureLog();A.save();}
     if(el.id==='edit-type'&&el.value==='bodyweight')$('edit-equipment').value='bodyweight';
     if(el.id==='backup-file'&&el.files?.length){const file=el.files[0];if(file.size>64*1024*1024)throw new Error('Backup exceeds the 64 MB limit.');file.text().then(A.importData).catch(e=>A.toast(e.message));el.value='';}
+    if(el.id==='target-backup-file'&&el.files?.length){const file=el.files[0];if(file.size>16*1024*1024)throw new Error('Target backup exceeds the 16 MB limit.');file.text().then(A.openTargetRestoreModal).catch(e=>A.toast(e.message));el.value='';}
   }catch(e){A.toast(e.message,6000);}
 });
 document.addEventListener('input',event=>{
@@ -515,14 +610,18 @@ root.onNativeTimerCancelled=deadline=>{const t=A.s().session?.timer;if(t&&Math.a
 root.onNativeWorkFinished=deadline=>{const w=A.s().session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500)expireWork(true);};
 root.onNativeWorkCancelled=deadline=>{const s=A.s(),w=s.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500){s.session.workTimer=null;A.save();A.render();}};
 root.onNativeImport=text=>A.importData(text);
+root.onNativeTargetBackupImport=text=>A.openTargetRestoreModal(text);
+root.onNativeEmailBackupStatus=()=>{if(A.ui.route==='settings'&&!A.ui.modal)A.render();};
 root.onNativeMessage=text=>A.toast(text,5000);
 root.onNativePermissions=()=>{if(A.ui.route==='settings'&&!A.ui.modal)A.render();};
 // The activity resumed: re-assert the wake flag and reconcile any native timer that
 // finished while the WebView was paused.
-root.onNativeResume=()=>{A.screenAwake();A.syncNativeTimer();};
+root.onNativeResume=()=>{A.screenAwake();A.syncNativeTimer();if(A.Backup?.getStatus().pendingCount>0)Promise.resolve(A.Backup.retryPending()).catch(()=>{});};
 root.onNativeBack=()=>{if(A.ui.modal){A.close();return true;}if(A.ui.route!=='today'&&!A.s().session){A.navigate('today');return true;}if(A.ui.route!=='session'&&A.s().session){A.navigate('session');return true;}return false;};
+root.addEventListener('online',()=>{if(A.Backup?.getStatus().pendingCount>0)Promise.resolve(A.Backup.retryPending()).catch(()=>{});});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){A.screenAwake();if(A.s().session?.timer&&A.s().session.timer.deadline<=Date.now())expire();}else{A.captureLog();A.save();}});
 A.render();A.screenAwake();if(A.Store.native)syncReminders();
+if(!A.Store.native&&A.Backup?.getStatus().pendingCount>0){Promise.resolve(A.Backup.retryPending()).catch(()=>{});}
 if(A.s().session){
   A.syncNativeTimer();
   if(A.s().session.timer){if(A.s().session.timer.deadline<=Date.now())A.s().session.timer=null;else A.scheduleTimer();}

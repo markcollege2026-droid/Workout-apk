@@ -45,6 +45,7 @@ public class ReminderReceiver extends BroadcastReceiver {
                 if(deadline>System.currentTimeMillis())RestTimerService.scheduleAlarm(c,deadline,type);
                 else if(deadline>0)RestTimerService.prefs(c).edit().putLong(key+"deadline",0).apply();
             }
+            EmailBackupJobService.reconcileOnBoot(c.getApplicationContext());
         }
     }
 }

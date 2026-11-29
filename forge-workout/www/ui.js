@@ -1,6 +1,6 @@
 (function(root){
 'use strict';
-const E=root.ForgeEngine,Store=root.ForgeStore,Seed=root.ForgeSeed;
+const E=root.ForgeEngine,Store=root.ForgeStore,Seed=root.ForgeSeed,BackupLib=root.ForgeBackup;
 const paths={
   home:'M3 10.5 12 3l9 7.5M5 9v11h5v-6h4v6h5V9',
   workout:'M3 9v6m3-9v12m12-12v12m3-9v6M6 12h12',
@@ -19,6 +19,7 @@ const paths={
   swap:'M4 7h16m-4-4 4 4-4 4M20 17H4m4-4-4 4 4 4',skip:'m5 5 11 7-11 7zM19 5v14',
   bell:'M18 8a6 6 0 0 0-12 0v7l-2 3h16l-2-3zM10 21h4',
   download:'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',upload:'M12 16V4m-5 5 5-5 5 5M4 16v5h16v-5',
+  mail:'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 2 8 6 8-6',
   search:'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15m5.5 13 5 5',
   info:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 11v6m0-10h.01',
   trophy:'M7 3h10v7a5 5 0 0 1-10 0zM7 5H3v3a4 4 0 0 0 4 4m10-7h4v3a4 4 0 0 1-4 4M12 15v6m-4 0h8',
@@ -31,7 +32,14 @@ const paths={
   shoulders:'M5 19v-8l-2-3 4-4h3m4 0h3l4 4-2 3v8M8 4l4 5 4-5M8 12h8m-4-3v10',
   grip:'M5 13V8a2 2 0 0 1 4 0v6-9a2 2 0 0 1 4 0v9-7a2 2 0 0 1 4 0v7-4a2 2 0 0 1 4 0v7c0 4-4 6-8 6-5 0-7-2-9-5l-2-4a2 2 0 0 1 3-2l3 3'
 };
-const A={E,Store,Seed,pages:{},ui:{route:Store.state.session?'session':'today',planned:null,libraryBlock:'all',search:'',showSubs:false,showArchived:false,progressExercise:'bench-press',chartMode:'weight',previewBlock:'all',calendar:new Date(),historyDate:null,modal:null,lastCommitted:null,reviewed:false},s:()=>Store.state};
+const A={E,Store,Seed,BackupLib,pages:{},ui:{route:Store.state.session?'session':'today',planned:null,libraryBlock:'all',search:'',showSubs:false,showArchived:false,progressExercise:'bench-press',chartMode:'weight',previewBlock:'all',calendar:new Date(),historyDate:null,modal:null,lastCommitted:null,reviewed:false},s:()=>Store.state};
+A.Backup=BackupLib.createController({
+  onStatusChange:()=>{
+    if(A.ui.route==='settings'&&!A.ui.modal&&!['INPUT','TEXTAREA'].includes(document.activeElement?.tagName)){
+      A.render();
+    }
+  }
+});
 A.escape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 A.icon=(name,cls='')=>`<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]||paths.workout}"/></svg>`;
 A.kg=v=>v===null||v===undefined?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:2});

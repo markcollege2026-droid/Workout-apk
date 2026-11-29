@@ -7,6 +7,8 @@ import android.database.SQLException;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.util.Log;
+import java.util.ArrayList;
+import java.util.List;
 import org.json.JSONObject;
 
 /**
@@ -16,10 +18,12 @@ import org.json.JSONObject;
  */
 public final class ForgeDatabase extends SQLiteOpenHelper {
     private static final String DB_NAME = "forge.sqlite";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
     /** Chunk size well below Android CursorWindow's ~2 MB ceiling. */
     private static final int CHUNK_CHARS = 262144;
     private static final int MAX_QUARANTINE_ROWS = 10;
+    private static final int MAX_EMAIL_QUEUE_ROWS = 25;
+    private static final int MAX_DELIVERED_KEYS = 200;
 
     private static ForgeDatabase instance;
 
@@ -67,14 +71,45 @@ public final class ForgeDatabase extends SQLiteOpenHelper {
             "reason TEXT NOT NULL, " +
             "quarantined_at INTEGER NOT NULL)"
         );
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS email_backup_config (" +
+            "id INTEGER PRIMARY KEY CHECK(id=1), " +
+            "enabled INTEGER NOT NULL DEFAULT 0, " +
+            "recipient TEXT NOT NULL DEFAULT '', " +
+            "endpoint_url TEXT NOT NULL DEFAULT '', " +
+            "shared_token TEXT NOT NULL DEFAULT '', " +
+            "include_history INTEGER NOT NULL DEFAULT 0, " +
+            "updated_at INTEGER NOT NULL)"
+        );
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS email_backup_queue (" +
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+            "idempotency_key TEXT NOT NULL UNIQUE, " +
+            "filename TEXT NOT NULL, " +
+            "payload_json TEXT NOT NULL, " +
+            "created_at INTEGER NOT NULL, " +
+            "attempts INTEGER NOT NULL DEFAULT 0, " +
+            "last_attempt_at INTEGER NOT NULL DEFAULT 0, " +
+            "last_error TEXT NOT NULL DEFAULT '')"
+        );
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS email_backup_delivered (" +
+            "idempotency_key TEXT PRIMARY KEY, " +
+            "delivered_at INTEGER NOT NULL)"
+        );
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS email_backup_meta (" +
+            "meta_key TEXT PRIMARY KEY, " +
+            "meta_value TEXT NOT NULL)"
+        );
     }
 
     /**
      * Reads a potentially multi-megabyte TEXT column without hitting Android's 2 MB CursorWindow limit.
      */
-    static String readStateColumn(SQLiteDatabase db, String table, String whereClause, String[] whereArgs) {
+    static String readTextColumn(SQLiteDatabase db, String table, String column, String whereClause, String[] whereArgs) {
         int totalChars;
-        try (Cursor lenCursor = db.rawQuery("SELECT LENGTH(state) FROM " + table + " WHERE " + whereClause, whereArgs)) {
+        try (Cursor lenCursor = db.rawQuery("SELECT LENGTH(" + column + ") FROM " + table + " WHERE " + whereClause, whereArgs)) {
             if (!lenCursor.moveToFirst() || lenCursor.isNull(0)) {
                 return null;
             }
@@ -84,14 +119,14 @@ public final class ForgeDatabase extends SQLiteOpenHelper {
             return "";
         }
         if (totalChars <= CHUNK_CHARS) {
-            try (Cursor c = db.rawQuery("SELECT state FROM " + table + " WHERE " + whereClause, whereArgs)) {
+            try (Cursor c = db.rawQuery("SELECT " + column + " FROM " + table + " WHERE " + whereClause, whereArgs)) {
                 return c.moveToFirst() ? c.getString(0) : null;
             }
         }
         StringBuilder sb = new StringBuilder(totalChars);
         int offset = 1; // SQLite SUBSTR is 1-indexed.
         while (offset <= totalChars) {
-            String sql = "SELECT SUBSTR(state, " + offset + ", " + CHUNK_CHARS + ") FROM " + table + " WHERE " + whereClause;
+            String sql = "SELECT SUBSTR(" + column + ", " + offset + ", " + CHUNK_CHARS + ") FROM " + table + " WHERE " + whereClause;
             try (Cursor c = db.rawQuery(sql, whereArgs)) {
                 if (!c.moveToFirst() || c.isNull(0)) {
                     throw new SQLException("Incomplete chunked read from " + table + " at offset " + offset);
@@ -107,6 +142,14 @@ public final class ForgeDatabase extends SQLiteOpenHelper {
         return sb.toString();
     }
 
+    static String readStateColumn(SQLiteDatabase db, String table, String whereClause, String[] whereArgs) {
+        return readTextColumn(db, table, "state", whereClause, whereArgs);
+    }
+
+    private static String stripUpdatedAt(String json) {
+        return json == null ? "" : json.replaceAll("\"updatedAt\"\\s*:\\s*\\d+", "\"updatedAt\":0");
+    }
+
     public synchronized String loadCurrent() {
         String state = readStateColumn(getReadableDatabase(), "workspace", "id=1", null);
         return state == null ? "" : state;
@@ -114,7 +157,7 @@ public final class ForgeDatabase extends SQLiteOpenHelper {
 
     /**
      * Saves a validated workspace into row 1 inside an immediate transaction, rotating the prior
-     * valid row 1 into row 2 and verifying read-back persistence before committing.
+     * valid row 1 into row 2 (only if content actually changed) and verifying read-back persistence.
      */
     public synchronized void saveWorkspace(String json, boolean preserveCurrentInPrevious) {
         if (json == null || json.isEmpty()) {
@@ -124,7 +167,10 @@ public final class ForgeDatabase extends SQLiteOpenHelper {
         sql.beginTransactionNonExclusive();
         try {
             if (preserveCurrentInPrevious) {
-                sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
+                String existing = readStateColumn(sql, "workspace", "id=1", null);
+                if (existing != null && !existing.isEmpty() && !stripUpdatedAt(existing).equals(stripUpdatedAt(json))) {
+                    sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
+                }
             }
             long now = System.currentTimeMillis();
             ContentValues v = new ContentValues();
@@ -273,5 +319,275 @@ public final class ForgeDatabase extends SQLiteOpenHelper {
             try { j.put("available", false); } catch (Exception ignored) {}
         }
         return j;
+    }
+
+    public static final class EmailBackupConfig {
+        public final boolean enabled;
+        public final String recipient;
+        public final String endpointUrl;
+        public final String sharedToken;
+        public final boolean includeHistory;
+        public final long updatedAt;
+
+        public EmailBackupConfig(boolean enabled, String recipient, String endpointUrl, String sharedToken, boolean includeHistory, long updatedAt) {
+            this.enabled = enabled;
+            this.recipient = recipient == null ? "" : recipient.trim();
+            this.endpointUrl = endpointUrl == null ? "" : endpointUrl.trim();
+            this.sharedToken = sharedToken == null ? "" : sharedToken;
+            this.includeHistory = includeHistory;
+            this.updatedAt = updatedAt;
+        }
+    }
+
+    public static final class QueuedBackupItem {
+        public final long id;
+        public final String idempotencyKey;
+        public final String filename;
+        public final String payloadJson;
+        public final long createdAt;
+        public final int attempts;
+
+        public QueuedBackupItem(long id, String idempotencyKey, String filename, String payloadJson, long createdAt, int attempts) {
+            this.id = id;
+            this.idempotencyKey = idempotencyKey;
+            this.filename = filename;
+            this.payloadJson = payloadJson;
+            this.createdAt = createdAt;
+            this.attempts = attempts;
+        }
+    }
+
+    public synchronized EmailBackupConfig loadEmailBackupConfig() {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT enabled, recipient, endpoint_url, shared_token, include_history, updated_at FROM email_backup_config WHERE id=1", null)) {
+            if (!c.moveToFirst()) {
+                return new EmailBackupConfig(false, "", "", "", false, 0L);
+            }
+            return new EmailBackupConfig(
+                c.getInt(0) != 0,
+                c.getString(1),
+                c.getString(2),
+                c.getString(3),
+                c.getInt(4) != 0,
+                c.getLong(5)
+            );
+        }
+    }
+
+    public synchronized void saveEmailBackupConfig(boolean enabled, String recipient, String endpointUrl, String newToken, boolean keepExistingToken, boolean includeHistory) {
+        SQLiteDatabase sql = getWritableDatabase();
+        sql.beginTransactionNonExclusive();
+        try {
+            EmailBackupConfig existing = loadEmailBackupConfig();
+            String tokenToSave = (keepExistingToken && (newToken == null || newToken.isEmpty()))
+                ? existing.sharedToken
+                : (newToken == null ? "" : newToken);
+            ContentValues v = new ContentValues();
+            v.put("id", 1);
+            v.put("enabled", enabled ? 1 : 0);
+            v.put("recipient", recipient == null ? "" : recipient.trim());
+            v.put("endpoint_url", endpointUrl == null ? "" : endpointUrl.trim());
+            v.put("shared_token", tokenToSave);
+            v.put("include_history", includeHistory ? 1 : 0);
+            v.put("updated_at", System.currentTimeMillis());
+            sql.insertWithOnConflict("email_backup_config", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+            sql.setTransactionSuccessful();
+        } finally {
+            sql.endTransaction();
+        }
+    }
+
+    /**
+     * Enqueues a committed workout backup idempotently.
+     * - Duplicate idempotencyKey (already queued or already delivered) returns false cleanly.
+     * - Bounded queue evicts ONLY oldest items if full, NEVER discarding the newly added backup.
+     */
+    public synchronized boolean enqueueEmailBackup(String idempotencyKey, String filename, String payloadJson) {
+        if (idempotencyKey == null || idempotencyKey.isEmpty() || payloadJson == null || payloadJson.isEmpty()) {
+            return false;
+        }
+        SQLiteDatabase sql = getWritableDatabase();
+        sql.beginTransactionNonExclusive();
+        try {
+            try (Cursor d = sql.rawQuery("SELECT 1 FROM email_backup_delivered WHERE idempotency_key=?", new String[]{idempotencyKey})) {
+                if (d.moveToFirst()) {
+                    sql.setTransactionSuccessful();
+                    return false;
+                }
+            }
+            try (Cursor q = sql.rawQuery("SELECT 1 FROM email_backup_queue WHERE idempotency_key=?", new String[]{idempotencyKey})) {
+                if (q.moveToFirst()) {
+                    sql.setTransactionSuccessful();
+                    return false;
+                }
+            }
+            ContentValues v = new ContentValues();
+            v.put("idempotency_key", idempotencyKey);
+            v.put("filename", filename == null || filename.isEmpty() ? "forge-targets.json" : filename);
+            v.put("payload_json", payloadJson);
+            v.put("created_at", System.currentTimeMillis());
+            v.put("attempts", 0);
+            v.put("last_attempt_at", 0L);
+            v.put("last_error", "");
+            long insertedId = sql.insertOrThrow("email_backup_queue", null, v);
+            // Evict only oldest superseded entries if capacity is exceeded; newest entry (insertedId) is always kept.
+            sql.execSQL(
+                "DELETE FROM email_backup_queue WHERE id != " + insertedId + " AND id NOT IN (" +
+                "SELECT id FROM email_backup_queue ORDER BY id DESC LIMIT " + MAX_EMAIL_QUEUE_ROWS + ")"
+            );
+            sql.setTransactionSuccessful();
+            return true;
+        } finally {
+            sql.endTransaction();
+        }
+    }
+
+    public synchronized int pendingEmailBackupCount() {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT COUNT(*) FROM email_backup_queue", null)) {
+            return c.moveToFirst() ? c.getInt(0) : 0;
+        }
+    }
+
+    public synchronized boolean isEmailBackupDelivered(String idempotencyKey) {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT 1 FROM email_backup_delivered WHERE idempotency_key=?", new String[]{idempotencyKey})) {
+            return c.moveToFirst();
+        }
+    }
+
+    public synchronized List<QueuedBackupItem> listPendingEmailBackups() {
+        SQLiteDatabase sql = getReadableDatabase();
+        List<long[]> metaRows = new ArrayList<>();
+        List<String[]> keyNames = new ArrayList<>();
+        try (Cursor c = sql.rawQuery("SELECT id, idempotency_key, filename, created_at, attempts FROM email_backup_queue ORDER BY id ASC", null)) {
+            while (c.moveToNext()) {
+                metaRows.add(new long[]{c.getLong(0), c.getLong(3), c.getInt(4)});
+                keyNames.add(new String[]{c.getString(1), c.getString(2)});
+            }
+        }
+        List<QueuedBackupItem> items = new ArrayList<>(metaRows.size());
+        for (int i = 0; i < metaRows.size(); i++) {
+            long rowId = metaRows.get(i)[0];
+            String payload = readTextColumn(sql, "email_backup_queue", "payload_json", "id=" + rowId, null);
+            if (payload != null) {
+                items.add(new QueuedBackupItem(
+                    rowId,
+                    keyNames.get(i)[0],
+                    keyNames.get(i)[1],
+                    payload,
+                    metaRows.get(i)[1],
+                    (int) metaRows.get(i)[2]
+                ));
+            }
+        }
+        return items;
+    }
+
+    public synchronized void markEmailBackupDelivered(long queueRowId, String idempotencyKey, String filename, long sentAtMillis) {
+        SQLiteDatabase sql = getWritableDatabase();
+        sql.beginTransactionNonExclusive();
+        try {
+            ContentValues d = new ContentValues();
+            d.put("idempotency_key", idempotencyKey);
+            d.put("delivered_at", sentAtMillis);
+            sql.insertWithOnConflict("email_backup_delivered", null, d, SQLiteDatabase.CONFLICT_REPLACE);
+            sql.execSQL(
+                "DELETE FROM email_backup_delivered WHERE idempotency_key NOT IN (" +
+                "SELECT idempotency_key FROM email_backup_delivered ORDER BY delivered_at DESC LIMIT " + MAX_DELIVERED_KEYS + ")"
+            );
+            sql.delete("email_backup_queue", "id=?", new String[]{Long.toString(queueRowId)});
+            putMetaLocked(sql, "last_success_at", Long.toString(sentAtMillis));
+            putMetaLocked(sql, "last_success_filename", filename == null ? "" : filename);
+            putMetaLocked(sql, "last_error", "");
+            putMetaLocked(sql, "last_attempt_at", Long.toString(sentAtMillis));
+            sql.setTransactionSuccessful();
+        } finally {
+            sql.endTransaction();
+        }
+    }
+
+    public synchronized void recordEmailBackupFailure(long queueRowId, String errorMessage) {
+        String safeError = errorMessage == null ? "Delivery failed" : errorMessage.substring(0, Math.min(240, errorMessage.length()));
+        long now = System.currentTimeMillis();
+        SQLiteDatabase sql = getWritableDatabase();
+        sql.beginTransactionNonExclusive();
+        try {
+            if (queueRowId > 0) {
+                sql.execSQL(
+                    "UPDATE email_backup_queue SET attempts = attempts + 1, last_attempt_at = ?, last_error = ? WHERE id = ?",
+                    new Object[]{now, safeError, queueRowId}
+                );
+            }
+            putMetaLocked(sql, "last_error", safeError);
+            putMetaLocked(sql, "last_attempt_at", Long.toString(now));
+            sql.setTransactionSuccessful();
+        } finally {
+            sql.endTransaction();
+        }
+    }
+
+    public synchronized void recordDirectEmailSuccess(String filename, long sentAtMillis, boolean isTest) {
+        SQLiteDatabase sql = getWritableDatabase();
+        sql.beginTransactionNonExclusive();
+        try {
+            if (!isTest) {
+                putMetaLocked(sql, "last_success_at", Long.toString(sentAtMillis));
+                putMetaLocked(sql, "last_success_filename", filename == null ? "" : filename);
+            } else {
+                putMetaLocked(sql, "last_test_at", Long.toString(sentAtMillis));
+            }
+            putMetaLocked(sql, "last_error", "");
+            putMetaLocked(sql, "last_attempt_at", Long.toString(sentAtMillis));
+            sql.setTransactionSuccessful();
+        } finally {
+            sql.endTransaction();
+        }
+    }
+
+    private static void putMetaLocked(SQLiteDatabase sql, String key, String value) {
+        ContentValues v = new ContentValues();
+        v.put("meta_key", key);
+        v.put("meta_value", value == null ? "" : value);
+        sql.insertWithOnConflict("email_backup_meta", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    private String getMeta(SQLiteDatabase sql, String key) {
+        try (Cursor c = sql.rawQuery("SELECT meta_value FROM email_backup_meta WHERE meta_key=?", new String[]{key})) {
+            return c.moveToFirst() ? c.getString(0) : "";
+        }
+    }
+
+    /** Returns safe status JSON for UI rendering; NEVER exposes shared_token. */
+    public synchronized JSONObject getEmailBackupStatusJson() {
+        JSONObject j = new JSONObject();
+        try {
+            SQLiteDatabase sql = getReadableDatabase();
+            EmailBackupConfig cfg = loadEmailBackupConfig();
+            int pendingCount = pendingEmailBackupCount();
+            long lastSuccessAt = parseLongSafe(getMeta(sql, "last_success_at"));
+            long lastTestAt = parseLongSafe(getMeta(sql, "last_test_at"));
+            long lastAttemptAt = parseLongSafe(getMeta(sql, "last_attempt_at"));
+            String lastError = getMeta(sql, "last_error");
+            String lastFilename = getMeta(sql, "last_success_filename");
+
+            j.put("enabled", cfg.enabled);
+            j.put("recipient", cfg.recipient);
+            j.put("endpointUrl", cfg.endpointUrl);
+            j.put("hasToken", !cfg.sharedToken.isEmpty());
+            j.put("includeHistory", cfg.includeHistory);
+            j.put("pendingCount", pendingCount);
+            j.put("lastSuccessAt", lastSuccessAt);
+            j.put("lastTestAt", lastTestAt);
+            j.put("lastAttemptAt", lastAttemptAt);
+            j.put("lastError", lastError == null ? "" : lastError);
+            j.put("lastFilename", lastFilename == null ? "" : lastFilename);
+        } catch (Exception e) {
+            Log.e("Forge", "Email backup status read failed", e);
+        }
+        return j;
+    }
+
+    private static long parseLongSafe(String value) {
+        if (value == null || value.isEmpty()) return 0L;
+        try { return Long.parseLong(value); } catch (NumberFormatException e) { return 0L; }
     }
 }

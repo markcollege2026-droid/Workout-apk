@@ -35,12 +35,14 @@ public class MainActivity extends Activity {
     private volatile boolean stateWriteLocked = false;
     private String pendingExport;
     private final ExecutorService files = Executors.newSingleThreadExecutor();
-    private static final int EXPORT=40, IMPORT=41, NOTIFICATIONS=42;
+    private final ExecutorService network = Executors.newSingleThreadExecutor();
+    private static final int EXPORT=40, IMPORT=41, NOTIFICATIONS=42, IMPORT_TARGET=43;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         current = new WeakReference<>(this);
         db = ForgeDatabase.get(this);
+        EmailBackupJobService.reconcileOnBoot(getApplicationContext());
         TimerSignals.channels(this);
         getWindow().setStatusBarColor(0xff101114);
         getWindow().setNavigationBarColor(0xff15161b);
@@ -88,9 +90,14 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume() {
         super.onResume();
+        if(db!=null && db.pendingEmailBackupCount()>0 && EmailBackupSender.isOnline(this)){
+            EmailBackupJobService.schedulePending(getApplicationContext());
+            triggerBackgroundEmailDrain(false);
+        }
         if(web!=null) {web.onResume();web.post(()->{
             web.evaluateJavascript("window.onNativePermissions&&window.onNativePermissions();",null);
             callback("onNativeTimerState",new Bridge().timerState());
+            callback("onNativeEmailBackupStatus",db.getEmailBackupStatusJson().toString());
             callback("onNativeResume","");
         });}
     }
@@ -98,7 +105,17 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if(current.get()==this)current.clear();
         if(web!=null){web.removeJavascriptInterface("Native");web.destroy();web=null;}
-        files.shutdown();super.onDestroy();
+        files.shutdown();network.shutdown();super.onDestroy();
+    }
+    private void triggerBackgroundEmailDrain(final boolean notifyResult){
+        final android.content.Context appCtx=getApplicationContext();
+        network.execute(()->{
+            EmailBackupSender.DeliveryResult res=EmailBackupSender.drainQueue(appCtx);
+            callback("onNativeEmailBackupStatus",ForgeDatabase.get(appCtx).getEmailBackupStatusJson().toString());
+            if(notifyResult){
+                message(res.ok?"Queued email backup(s) delivered.":"Email backup retry failed: "+res.message);
+            }
+        });
     }
     @Override public void onBackPressed() {
         if(web==null){moveTaskToBack(true);return;}
@@ -221,6 +238,69 @@ public class MainActivity extends Activity {
             Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/plain","application/octet-stream"});
             try{startActivityForResult(i,IMPORT);}catch(Exception e){message("No Android document picker available.");}
         });}
+        @JavascriptInterface public void importTargetBackup(){runOnUiThread(()->{
+            Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/plain","application/octet-stream"});
+            try{startActivityForResult(i,IMPORT_TARGET);}catch(Exception e){message("No Android document picker available.");}
+        });}
+        @JavascriptInterface public String getEmailBackupStatus(){
+            try{return db.getEmailBackupStatusJson().toString();}catch(Exception e){return "{}";}
+        }
+        @JavascriptInterface public String saveEmailBackupConfig(String json){
+            try{
+                JSONObject cfg=new JSONObject(json);
+                boolean enabled=cfg.optBoolean("enabled",false);
+                String recipient=cfg.optString("recipient","").trim();
+                String endpointUrl=cfg.optString("endpointUrl","").trim();
+                String token=cfg.optString("sharedToken","");
+                boolean keepExisting=cfg.optBoolean("keepExistingToken",true);
+                boolean includeHistory=cfg.optBoolean("includeHistory",false);
+                if(!endpointUrl.isEmpty()&&!EmailBackupSender.isValidHttpsUrl(endpointUrl)){
+                    return "Apps Script Web App URL must start with https://";
+                }
+                db.saveEmailBackupConfig(enabled,recipient,endpointUrl,token,keepExisting,includeHistory);
+                if(enabled&&db.pendingEmailBackupCount()>0){
+                    EmailBackupJobService.schedulePending(getApplicationContext());
+                    triggerBackgroundEmailDrain(false);
+                }
+                return "ok";
+            }catch(Exception e){return "Could not save email settings: "+e.getMessage();}
+        }
+        @JavascriptInterface public String enqueueEmailBackup(String idempotencyKey,String filename,String payloadJson){
+            try{
+                boolean added=db.enqueueEmailBackup(idempotencyKey,filename,payloadJson);
+                if(added){
+                    EmailBackupJobService.schedulePending(getApplicationContext());
+                    triggerBackgroundEmailDrain(false);
+                }
+                return added?"queued":"duplicate";
+            }catch(Exception e){
+                Log.w("ForgeBackup","Queue email backup failed: "+e.getMessage());
+                return "error: "+e.getMessage();
+            }
+        }
+        @JavascriptInterface public void retryEmailBackups(){
+            EmailBackupJobService.schedulePending(getApplicationContext());
+            triggerBackgroundEmailDrain(true);
+        }
+        @JavascriptInterface public void sendTestEmailBackup(final String filename,final String payloadJson){
+            final android.content.Context appCtx=getApplicationContext();
+            network.execute(()->{
+                EmailBackupSender.DeliveryResult res=EmailBackupSender.sendImmediate(appCtx,"test",filename,payloadJson);
+                callback("onNativeEmailBackupStatus",ForgeDatabase.get(appCtx).getEmailBackupStatusJson().toString());
+                message(res.ok?"Test email sent. Check your Gmail inbox.":"Test email failed: "+res.message);
+            });
+        }
+        @JavascriptInterface public void sendEmailBackupNow(final String filename,final String payloadJson){
+            final android.content.Context appCtx=getApplicationContext();
+            network.execute(()->{
+                EmailBackupSender.DeliveryResult res=EmailBackupSender.sendImmediate(appCtx,"backup",filename,payloadJson);
+                if(res.ok&&ForgeDatabase.get(appCtx).pendingEmailBackupCount()>0){
+                    EmailBackupSender.drainQueue(appCtx);
+                }
+                callback("onNativeEmailBackupStatus",ForgeDatabase.get(appCtx).getEmailBackupStatusJson().toString());
+                message(res.ok?"Target backup emailed to your inbox.":"Email backup failed: "+res.message);
+            });
+        }
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grantResults){
         super.onRequestPermissionsResult(request,permissions,grantResults);
@@ -233,11 +313,12 @@ public class MainActivity extends Activity {
         if(request==EXPORT){
             final String json=pendingExport;pendingExport=null;if(json==null){message("Please export again; the pending file was cleared.");return;}
             files.execute(()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){if(out==null)throw new Exception("Cannot open file");out.write(json.getBytes(StandardCharsets.UTF_8));out.flush();message("JSON backup saved.");}catch(Exception e){message("Backup failed: "+e.getMessage());}});
-        }else if(request==IMPORT){
+        }else if(request==IMPORT||request==IMPORT_TARGET){
+            final String cbName=request==IMPORT_TARGET?"onNativeTargetBackupImport":"onNativeImport";
             files.execute(()->{try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 if(in==null)throw new Exception("Cannot open file");byte[] buffer=new byte[8192];int read,total=0;
                 while((read=in.read(buffer))!=-1){total+=read;if(total>64*1024*1024)throw new Exception("Backup exceeds the 64 MB safety limit");out.write(buffer,0,read);}
-                callback("onNativeImport",new String(out.toByteArray(),StandardCharsets.UTF_8));
+                callback(cbName,new String(out.toByteArray(),StandardCharsets.UTF_8));
             }catch(Exception e){message("Restore failed: "+e.getMessage());}});
         }
     }

@@ -240,6 +240,11 @@ const path=require('node:path');
   check('Pre-workout review accepts/rejects/defers without duplicates and never blocks starting');
   await featurePage.reload();
   await featurePage.locator('[data-action="nav"][data-route="settings"]:visible').first().click();
+  await expect(featurePage.locator('#email-backup-card')).toContainText('Email target backups');
+  await featurePage.locator('[data-action="email-backup-guide"]').click();
+  await expect(featurePage.locator('#modal-title')).toContainText('One-time Gmail backup setup');
+  await featurePage.locator('[data-action="close-modal"]').click();
+  check('Email target backups settings card and setup guide modal render cleanly');
   await featurePage.locator('[data-action="recover-previous"]').click();
   await expect(featurePage.locator('#modal-title')).toContainText('Restore the previous workspace');
   await expect(featurePage.locator('.modal-body')).toContainText('Saved');
@@ -251,14 +256,22 @@ const path=require('node:path');
   const corruptPage=await browser.newPage({viewport:{width:390,height:844}});
   corruptPage.on('pageerror',e=>errors.push(e.message));
   corruptPage.on('console',m=>{if(m.type()==='error')errors.push(m.text());});
-  await corruptPage.addInitScript(()=>{try{localStorage.setItem('forge.workout.v1','{"version":999}');}catch(e){}});
+  await corruptPage.addInitScript(()=>{try{if(!sessionStorage.getItem('seededCorrupt')){sessionStorage.setItem('seededCorrupt','1');localStorage.setItem('forge.workout.v1','{"version":999}');}}catch(e){}});
   await corruptPage.goto(process.env.FORGE_URL||'http://localhost:3000');
   await expect(corruptPage.locator('#modal-title')).toContainText('needs attention');
   expect(await corruptPage.evaluate(()=>localStorage.getItem('forge.workout.v1'))).toBe('{"version":999}');
   await corruptPage.locator('[data-action="close-modal"]').first().click();
+  await expect(corruptPage.locator('#storage-lock-banner')).toContainText('Read-only recovery mode');
   await corruptPage.locator('[data-action="block-toggle"][data-id="legs"]').click();
+  // Incidental UI changes must NEVER overwrite unreadable user data!
+  expect(await corruptPage.evaluate(()=>localStorage.getItem('forge.workout.v1'))).toBe('{"version":999}');
+  // Only explicit user-confirmed reset archives the unreadable data into quarantine and starts fresh:
+  await corruptPage.locator('[data-action="open-storage-recovery"]').click();
+  await corruptPage.locator('[data-action="reset-locked-prompt"]').click();
+  await corruptPage.locator('[data-action="reset-locked-confirm"]').click();
   expect(await corruptPage.evaluate(()=>JSON.parse(localStorage.getItem('forge.workout.v1')).version)).toBe(2);
-  await corruptPage.close();check('Corrupt saved state warns without silent overwrite and recovers on first change');
+  expect(await corruptPage.evaluate(()=>JSON.parse(localStorage.getItem('forge.workout.v1.quarantine'))[0].raw)).toBe('{"version":999}');
+  await corruptPage.close();check('Unreadable saved state is write-locked against accidental overwrite and archives raw data before explicit reset');
   expect(errors).toEqual([]);check('Zero JavaScript page errors');
   fs.writeFileSync('tests/ui-results.json',JSON.stringify({passed:checks.length,checks,errors},null,2));console.log('\n'+checks.length+' UI checks passed.');
  }catch(e){console.error(e);await page.screenshot({path:'tests/artifacts/failure.png',fullPage:true});console.error('JS errors:',errors);process.exitCode=1;}

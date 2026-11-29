@@ -1446,6 +1446,703 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 })(typeof window !== "undefined" ? window : globalThis);
 (function(root) {
   "use strict";
+  const E = root.ForgeEngine || (typeof require === "function" ? require("./engine.js") : null);
+  const FORMAT = "forge-target-backup";
+  const SCHEMA_VERSION = 1;
+  const MAX_QUEUE_ITEMS = 25;
+  const MAX_DELIVERED_KEYS = 200;
+  const LS_CONFIG = "forge.workout.v1.emailConfig";
+  const LS_QUEUE = "forge.workout.v1.emailQueue";
+  const LS_DELIVERED = "forge.workout.v1.emailDelivered";
+  const LS_META = "forge.workout.v1.emailMeta";
+  const UNSAFE_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+  const finite = (n, lo, hi) => typeof n === "number" && Number.isFinite(n) && n >= lo && n <= hi;
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+  function buildBackupFilename(atMs = Date.now(), suffix = "") {
+    const d = new Date(atMs);
+    const stamp = d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate()) + "_" + pad2(d.getUTCHours()) + "-" + pad2(d.getUTCMinutes()) + "-" + pad2(d.getUTCSeconds());
+    const cleanSuffix = suffix ? "-" + String(suffix).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) : "";
+    return "forge-targets-" + stamp + cleanSuffix + ".json";
+  }
+  function isValidEmail(email) {
+    return typeof email === "string" && email.trim().length >= 3 && email.trim().length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  }
+  function isValidHttpsUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 2048 || /\s/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" && !!parsed.hostname && !parsed.username && !parsed.password;
+    } catch (e) {
+      return false;
+    }
+  }
+  function validateConfig(cfg, { requireComplete = false } = {}) {
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+      throw new Error("Invalid email backup configuration.");
+    }
+    const enabled = cfg.enabled === true;
+    const recipient = typeof cfg.recipient === "string" ? cfg.recipient.trim() : "";
+    const endpointUrl = typeof cfg.endpointUrl === "string" ? cfg.endpointUrl.trim() : "";
+    const sharedToken = typeof cfg.sharedToken === "string" ? cfg.sharedToken : "";
+    const hasSavedToken = cfg.hasSavedToken === true;
+    if (endpointUrl && !isValidHttpsUrl(endpointUrl)) {
+      throw new Error("Apps Script Web App URL must be a valid https:// URL.");
+    }
+    if (recipient && !isValidEmail(recipient)) {
+      throw new Error("Enter a valid recipient email address.");
+    }
+    if (sharedToken && (sharedToken.length < 8 || sharedToken.length > 512)) {
+      throw new Error("Shared secret token must be between 8 and 512 characters.");
+    }
+    if (enabled || requireComplete) {
+      if (!isValidEmail(recipient)) {
+        throw new Error("Enter a valid recipient Gmail address.");
+      }
+      if (!isValidHttpsUrl(endpointUrl)) {
+        throw new Error("Enter your https:// Google Apps Script Web App URL.");
+      }
+      if (!sharedToken && !hasSavedToken) {
+        throw new Error("Enter your shared secret token (at least 8 characters).");
+      }
+    }
+    return {
+      enabled,
+      recipient,
+      endpointUrl,
+      sharedToken,
+      includeHistory: cfg.includeHistory === true
+    };
+  }
+  function classifyTarget(state, exercise, rawTarget) {
+    var _a;
+    if (!rawTarget || typeof rawTarget !== "object") {
+      return { mode: "default", manual: false, weight: exercise.equipment === "bodyweight" ? 0 : null, reps: exercise.min, overriddenAt: null };
+    }
+    if (rawTarget.manual === true) {
+      return {
+        mode: "manual",
+        manual: true,
+        weight: rawTarget.weight,
+        reps: rawTarget.reps,
+        overriddenAt: finite(rawTarget.overriddenAt, 0, 1e14) ? rawTarget.overriddenAt : null
+      };
+    }
+    if (exercise.equipment !== "bodyweight") {
+      if (rawTarget.weight !== null && rawTarget.weight !== void 0) {
+        return { mode: "automatic", manual: false, weight: rawTarget.weight, reps: rawTarget.reps, overriddenAt: null };
+      }
+      return { mode: "default", manual: false, weight: null, reps: rawTarget.reps, overriddenAt: null };
+    }
+    const acceptedSug = state.suggestions && state.suggestions[exercise.id] && state.suggestions[exercise.id].decision === "accepted";
+    if (rawTarget.weight !== 0 || rawTarget.reps !== exercise.min || acceptedSug) {
+      return { mode: "automatic", manual: false, weight: (_a = rawTarget.weight) != null ? _a : 0, reps: rawTarget.reps, overriddenAt: null };
+    }
+    return { mode: "default", manual: false, weight: 0, reps: rawTarget.reps, overriddenAt: null };
+  }
+  function buildTargetBackup(state, options = {}) {
+    if (!state || typeof state !== "object" || !Array.isArray(state.exercises) || !state.targets) {
+      throw new Error("Cannot build target backup from invalid workspace state.");
+    }
+    const nowMs = finite(options.now, 0, 1e14) ? options.now : Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const targets = {};
+    let manualTargets = 0, configuredAutomaticTargets = 0, unconfiguredDefaults = 0;
+    for (const ex of state.exercises) {
+      if (!ex || typeof ex.id !== "string" || UNSAFE_KEYS.has(ex.id)) continue;
+      const raw = state.targets[ex.id];
+      const classified = classifyTarget(state, ex, raw);
+      if (classified.mode === "manual") manualTargets++;
+      else if (classified.mode === "automatic") configuredAutomaticTargets++;
+      else unconfiguredDefaults++;
+      targets[ex.id] = {
+        exerciseId: ex.id,
+        name: ex.name,
+        block: ex.block,
+        type: ex.type,
+        equipment: ex.equipment,
+        mode: classified.mode,
+        manual: classified.manual,
+        weight: classified.weight,
+        reps: classified.reps,
+        overriddenAt: classified.overriddenAt
+      };
+    }
+    const doc = {
+      format: FORMAT,
+      schemaVersion: SCHEMA_VERSION,
+      createdAt,
+      createdAtMs: nowMs,
+      reason: typeof options.reason === "string" ? options.reason : "workout-commit",
+      sourceWorkspaceVersion: state.version || 2,
+      summary: {
+        totalExercises: Object.keys(targets).length,
+        manualTargets,
+        configuredAutomaticTargets,
+        unconfiguredDefaults
+      },
+      targets
+    };
+    if (options.session && typeof options.session === "object") {
+      const sess = options.session;
+      doc.sessionSummary = {
+        sessionId: sess.id,
+        startedAt: sess.startedAt,
+        endedAt: sess.endedAt || nowMs,
+        blocks: Array.isArray(sess.blocks) ? [...sess.blocks] : [],
+        workingSets: Array.isArray(sess.records) ? sess.records.filter((r) => r && !r.warmup && r.confirmed).length : 0
+      };
+    }
+    if (options.includeHistory === true && Array.isArray(state.sessions)) {
+      doc.history = E.clone(state.sessions);
+    }
+    return doc;
+  }
+  function validateTargetBackup(doc) {
+    const fail = (msg) => {
+      throw new Error("Invalid target backup: " + msg);
+    };
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) fail("backup must be a JSON object");
+    if (doc.format !== FORMAT) fail('unrecognized backup format (expected "' + FORMAT + '")');
+    if (!Number.isInteger(doc.schemaVersion) || doc.schemaVersion < 1 || doc.schemaVersion > SCHEMA_VERSION) {
+      if (Number.isInteger(doc.schemaVersion) && doc.schemaVersion > SCHEMA_VERSION) {
+        fail("unsupported newer backup schemaVersion " + doc.schemaVersion + " (this app supports v1)");
+      }
+      fail("unsupported schemaVersion");
+    }
+    if (typeof doc.createdAt !== "string" || !Number.isFinite(Date.parse(doc.createdAt))) {
+      fail("missing or invalid createdAt timestamp");
+    }
+    if (!doc.targets || typeof doc.targets !== "object" || Array.isArray(doc.targets)) {
+      fail("missing targets object");
+    }
+    const entries = Object.entries(doc.targets);
+    if (entries.length < 1 || entries.length > 1e3) fail("targets count must be between 1 and 1,000");
+    for (const [id, entry] of entries) {
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || UNSAFE_KEYS.has(id)) {
+        fail('invalid exercise ID "' + String(id).slice(0, 40) + '"');
+      }
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) fail("malformed target entry for " + id);
+      if (entry.exerciseId !== id) fail("mismatched exerciseId for " + id);
+      if (!["manual", "automatic", "default"].includes(entry.mode)) fail("invalid target mode for " + id);
+      if (typeof entry.manual !== "boolean" || entry.manual !== (entry.mode === "manual")) {
+        fail("inconsistent manual flag for " + id);
+      }
+      if (!Number.isInteger(entry.reps) || !finite(entry.reps, 1, 3600)) {
+        fail("invalid target reps for " + id);
+      }
+      if (entry.mode === "manual" || entry.mode === "automatic") {
+        if (!finite(entry.weight, 0, 1e3)) fail("invalid target weight for " + id);
+      } else {
+        if (entry.weight !== null && !finite(entry.weight, 0, 1e3)) fail("invalid default weight for " + id);
+      }
+      if (entry.overriddenAt !== null && entry.overriddenAt !== void 0 && !finite(entry.overriddenAt, 0, 1e14)) {
+        fail("invalid overriddenAt timestamp for " + id);
+      }
+    }
+    if (doc.history !== void 0) {
+      if (!Array.isArray(doc.history) || doc.history.length > 1e4) fail("invalid optional history array");
+    }
+    return true;
+  }
+  function parseTargetBackup(raw) {
+    if (typeof raw !== "string") throw new Error("Invalid target backup: file content must be text.");
+    if (raw.length > 16 * 1024 * 1024) throw new Error("Invalid target backup: file exceeds 16 MB limit.");
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      throw new Error("Invalid target backup: corrupt JSON (" + e.message + ")");
+    }
+    validateTargetBackup(parsed);
+    return parsed;
+  }
+  function applyTargetBackup(state, backupDocOrText) {
+    const doc = typeof backupDocOrText === "string" ? parseTargetBackup(backupDocOrText) : backupDocOrText;
+    validateTargetBackup(doc);
+    if (!state || typeof state !== "object") throw new Error("Current workspace state is invalid.");
+    const next = E.clone(state);
+    const exerciseMap = /* @__PURE__ */ new Map();
+    for (const ex of next.exercises) {
+      exerciseMap.set(ex.id, ex);
+    }
+    const skippedUnknownExercises = [];
+    let restoredManual = 0, restoredAutomatic = 0, restoredDefaults = 0;
+    const now = Date.now();
+    for (const [id, entry] of Object.entries(doc.targets)) {
+      const ex = exerciseMap.get(id);
+      if (!ex) {
+        skippedUnknownExercises.push({ exerciseId: id, name: typeof entry.name === "string" ? entry.name : id });
+        continue;
+      }
+      if (entry.mode === "manual") {
+        const t = { weight: entry.weight, reps: entry.reps, manual: true };
+        if (finite(entry.overriddenAt, 0, 1e14)) t.overriddenAt = entry.overriddenAt;
+        else t.overriddenAt = now;
+        next.targets[id] = t;
+        const sug = next.suggestions && next.suggestions[id];
+        if (sug && E.outstanding && E.outstanding(sug)) {
+          sug.decision = "rejected";
+          sug.accepted = false;
+          if (!sug.decidedAt) sug.decidedAt = now;
+          if (!sug.rejectedAt) sug.rejectedAt = now;
+          sug.manualOverrideAt = t.overriddenAt;
+        }
+        restoredManual++;
+      } else if (entry.mode === "automatic") {
+        next.targets[id] = { weight: entry.weight, reps: entry.reps };
+        restoredAutomatic++;
+      } else {
+        next.targets[id] = { weight: ex.equipment === "bodyweight" ? 0 : null, reps: ex.min };
+        restoredDefaults++;
+      }
+      if (next.session && Array.isArray(next.session.entries)) {
+        const effective = E.target(next, ex);
+        for (const en of next.session.entries) {
+          if (en.exerciseId === id) {
+            en.targetWeight = effective.weight;
+            en.targetReps = effective.reps;
+            en.manualTarget = effective.manual === true;
+          }
+        }
+      }
+    }
+    E.migrate(next);
+    E.validate(next);
+    return {
+      state: next,
+      backupCreatedAt: doc.createdAt,
+      restoredManual,
+      restoredAutomatic,
+      restoredDefaults,
+      skippedUnknownExercises
+    };
+  }
+  function createController(opts = {}) {
+    const storage = opts.localStorage || (typeof root.localStorage !== "undefined" ? root.localStorage : null);
+    const getNative = () => opts.native !== void 0 ? opts.native : typeof root.Native !== "undefined" ? root.Native : null;
+    const getFetch = () => opts.fetch || (typeof root.fetch === "function" ? root.fetch.bind(root) : null);
+    const getOnline = () => opts.isOnline ? opts.isOnline() : typeof root.navigator !== "undefined" && root.navigator.onLine === false ? false : true;
+    const onStatusChange = typeof opts.onStatusChange === "function" ? opts.onStatusChange : () => {
+    };
+    let drainPromise = null;
+    let lastNativeStatus = null;
+    function readJson(key, fallback) {
+      if (!storage) return fallback;
+      try {
+        const raw = storage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch (e) {
+        return fallback;
+      }
+    }
+    function writeJson(key, val) {
+      if (!storage) return;
+      storage.setItem(key, JSON.stringify(val));
+    }
+    function hasNativeEmailBridge() {
+      const nat = getNative();
+      return !!(nat && typeof nat.getEmailBackupStatus === "function" && typeof nat.enqueueEmailBackup === "function");
+    }
+    function getStatus() {
+      if (hasNativeEmailBridge()) {
+        try {
+          const s = JSON.parse(getNative().getEmailBackupStatus() || "{}");
+          lastNativeStatus = s;
+          return {
+            enabled: !!s.enabled,
+            recipient: s.recipient || "",
+            endpointUrl: s.endpointUrl || "",
+            hasToken: !!s.hasToken,
+            includeHistory: !!s.includeHistory,
+            pendingCount: Number(s.pendingCount) || 0,
+            lastSuccessAt: Number(s.lastSuccessAt) || 0,
+            lastTestAt: Number(s.lastTestAt) || 0,
+            lastAttemptAt: Number(s.lastAttemptAt) || 0,
+            lastError: s.lastError || "",
+            lastFilename: s.lastFilename || ""
+          };
+        } catch (e) {
+          if (lastNativeStatus) return lastNativeStatus;
+        }
+      }
+      const cfg = readJson(LS_CONFIG, { enabled: false, recipient: "", endpointUrl: "", sharedToken: "", includeHistory: false });
+      const queue = readJson(LS_QUEUE, []);
+      const meta = readJson(LS_META, {});
+      return {
+        enabled: !!cfg.enabled,
+        recipient: cfg.recipient || "",
+        endpointUrl: cfg.endpointUrl || "",
+        hasToken: typeof cfg.sharedToken === "string" && cfg.sharedToken.length >= 8,
+        includeHistory: !!cfg.includeHistory,
+        pendingCount: Array.isArray(queue) ? queue.length : 0,
+        lastSuccessAt: Number(meta.lastSuccessAt) || 0,
+        lastTestAt: Number(meta.lastTestAt) || 0,
+        lastAttemptAt: Number(meta.lastAttemptAt) || 0,
+        lastError: meta.lastError || "",
+        lastFilename: meta.lastFilename || ""
+      };
+    }
+    function saveConfig(input) {
+      const current = getStatus();
+      const typedToken = typeof input.sharedToken === "string" ? input.sharedToken.trim() : "";
+      const validated = validateConfig({
+        enabled: !!input.enabled,
+        recipient: input.recipient,
+        endpointUrl: input.endpointUrl,
+        sharedToken: typedToken,
+        hasSavedToken: current.hasToken && input.keepExistingToken !== false,
+        includeHistory: !!input.includeHistory
+      });
+      if (hasNativeEmailBridge()) {
+        const res = getNative().saveEmailBackupConfig(JSON.stringify({
+          enabled: validated.enabled,
+          recipient: validated.recipient,
+          endpointUrl: validated.endpointUrl,
+          sharedToken: typedToken,
+          keepExistingToken: typedToken === "",
+          includeHistory: validated.includeHistory
+        }));
+        if (res !== "ok") throw new Error(res || "Could not save email backup settings.");
+        onStatusChange(getStatus());
+        return getStatus();
+      }
+      const existingCfg = readJson(LS_CONFIG, {});
+      const tokenToStore = typedToken !== "" ? typedToken : existingCfg.sharedToken || "";
+      writeJson(LS_CONFIG, {
+        enabled: validated.enabled,
+        recipient: validated.recipient,
+        endpointUrl: validated.endpointUrl,
+        sharedToken: tokenToStore,
+        includeHistory: validated.includeHistory,
+        updatedAt: Date.now()
+      });
+      const status = getStatus();
+      onStatusChange(status);
+      if (validated.enabled && status.pendingCount > 0) {
+        drainQueue().catch(() => {
+        });
+      }
+      return status;
+    }
+    async function postJsonHttps(endpointUrl, bodyObj) {
+      if (!isValidHttpsUrl(endpointUrl)) {
+        return { ok: false, error: "HTTPS endpoint URL is required.", retryable: false };
+      }
+      const fetchFn = getFetch();
+      if (!fetchFn) {
+        return { ok: false, error: "Network fetch is unavailable in this environment.", retryable: true };
+      }
+      try {
+        const resp = await fetchFn(endpointUrl, {
+          method: "POST",
+          redirect: "follow",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(bodyObj)
+        });
+        if (resp && typeof resp.url === "string" && resp.url && !isValidHttpsUrl(resp.url)) {
+          return { ok: false, error: "Blocked insecure non-HTTPS redirect.", retryable: false };
+        }
+        if (!resp.ok) {
+          const retryable = resp.status === 408 || resp.status === 429 || resp.status >= 500;
+          return { ok: false, error: "HTTP " + resp.status + " from Apps Script endpoint.", retryable };
+        }
+        let data;
+        try {
+          const text = await resp.text();
+          data = JSON.parse(text);
+        } catch (parseErr) {
+          return { ok: false, error: 'Apps Script did not return valid JSON. Check Web App access ("Anyone").', retryable: false };
+        }
+        if (data && data.ok === true) {
+          return { ok: true, filename: data.filename || bodyObj.filename, sentAt: data.sentAt || (/* @__PURE__ */ new Date()).toISOString() };
+        }
+        const code = data && data.code || "";
+        const err = data && data.error || "Apps Script rejected the backup request.";
+        return {
+          ok: false,
+          code,
+          error: String(err).slice(0, 220),
+          retryable: code === "QUOTA_EXCEEDED" || code === "INTERNAL_ERROR"
+        };
+      } catch (netErr) {
+        return {
+          ok: false,
+          error: "Network error: " + String(netErr && netErr.message ? netErr.message : "offline").slice(0, 180),
+          retryable: true
+        };
+      }
+    }
+    function enqueueLocal(idempotencyKey, filename, backupDoc) {
+      const delivered = readJson(LS_DELIVERED, []);
+      if (Array.isArray(delivered) && delivered.some((d) => d && d.key === idempotencyKey)) {
+        return { queued: false, duplicate: true };
+      }
+      let queue = readJson(LS_QUEUE, []);
+      if (!Array.isArray(queue)) queue = [];
+      if (queue.some((item) => item && item.idempotencyKey === idempotencyKey)) {
+        return { queued: false, duplicate: true };
+      }
+      queue.push({
+        idempotencyKey,
+        filename,
+        backup: backupDoc,
+        createdAt: Date.now(),
+        attempts: 0,
+        lastAttemptAt: 0,
+        lastError: ""
+      });
+      if (queue.length > MAX_QUEUE_ITEMS) {
+        queue = queue.slice(queue.length - MAX_QUEUE_ITEMS);
+      }
+      writeJson(LS_QUEUE, queue);
+      onStatusChange(getStatus());
+      return { queued: true, duplicate: false };
+    }
+    async function drainQueue() {
+      if (hasNativeEmailBridge()) {
+        getNative().retryEmailBackups();
+        return { ok: true, delegatedToNative: true };
+      }
+      if (drainPromise) return drainPromise;
+      drainPromise = (async () => {
+        let queue = readJson(LS_QUEUE, []);
+        if (!Array.isArray(queue) || queue.length === 0) {
+          return { ok: true, sent: 0 };
+        }
+        const cfg = readJson(LS_CONFIG, {});
+        const meta = readJson(LS_META, {});
+        try {
+          validateConfig(__spreadProps(__spreadValues({}, cfg), { hasSavedToken: false }), { requireComplete: true });
+        } catch (cfgErr) {
+          meta.lastError = cfgErr.message;
+          meta.lastAttemptAt = Date.now();
+          writeJson(LS_META, meta);
+          onStatusChange(getStatus());
+          return { ok: false, sent: 0, error: cfgErr.message };
+        }
+        if (!getOnline()) {
+          const msg = "Offline — backup safely queued and will send automatically when online.";
+          meta.lastError = msg;
+          meta.lastAttemptAt = Date.now();
+          writeJson(LS_META, meta);
+          onStatusChange(getStatus());
+          return { ok: false, sent: 0, offline: true, error: msg };
+        }
+        let sent = 0;
+        while (queue.length > 0) {
+          const item = queue[0];
+          let delivered = readJson(LS_DELIVERED, []);
+          if (!Array.isArray(delivered)) delivered = [];
+          if (delivered.some((d) => d && d.key === item.idempotencyKey)) {
+            queue.shift();
+            writeJson(LS_QUEUE, queue);
+            continue;
+          }
+          const res = await postJsonHttps(cfg.endpointUrl, {
+            action: "backup",
+            token: cfg.sharedToken,
+            recipient: cfg.recipient,
+            filename: item.filename,
+            backup: item.backup
+          });
+          const now = Date.now();
+          if (res.ok) {
+            delivered.unshift({ key: item.idempotencyKey, deliveredAt: now });
+            if (delivered.length > MAX_DELIVERED_KEYS) delivered = delivered.slice(0, MAX_DELIVERED_KEYS);
+            writeJson(LS_DELIVERED, delivered);
+            queue = readJson(LS_QUEUE, []).filter((q) => q && q.idempotencyKey !== item.idempotencyKey);
+            writeJson(LS_QUEUE, queue);
+            meta.lastSuccessAt = now;
+            meta.lastFilename = item.filename;
+            meta.lastAttemptAt = now;
+            meta.lastError = "";
+            writeJson(LS_META, meta);
+            sent++;
+            onStatusChange(getStatus());
+          } else {
+            queue = readJson(LS_QUEUE, []);
+            if (queue[0] && queue[0].idempotencyKey === item.idempotencyKey) {
+              queue[0].attempts = (Number(queue[0].attempts) || 0) + 1;
+              queue[0].lastAttemptAt = now;
+              queue[0].lastError = res.error;
+              writeJson(LS_QUEUE, queue);
+            }
+            meta.lastAttemptAt = now;
+            meta.lastError = res.error;
+            writeJson(LS_META, meta);
+            onStatusChange(getStatus());
+            return { ok: false, sent, error: res.error, retryable: res.retryable };
+          }
+        }
+        return { ok: true, sent };
+      })().finally(() => {
+        drainPromise = null;
+      });
+      return drainPromise;
+    }
+    function enqueueCommittedSession(state, committedSession) {
+      try {
+        const status = getStatus();
+        if (!status.enabled) return { skipped: true, reason: "disabled" };
+        if (!committedSession || typeof committedSession.id !== "string") {
+          return { skipped: true, reason: "missing-session" };
+        }
+        const idempotencyKey = "session:" + committedSession.id;
+        const nowMs = Date.now();
+        const doc = buildTargetBackup(state, {
+          now: nowMs,
+          reason: "workout-commit",
+          session: committedSession,
+          includeHistory: status.includeHistory
+        });
+        const filename = buildBackupFilename(nowMs, committedSession.id.slice(0, 8));
+        if (hasNativeEmailBridge()) {
+          const nativeRes = getNative().enqueueEmailBackup(idempotencyKey, filename, JSON.stringify(doc));
+          onStatusChange(getStatus());
+          return { queued: nativeRes === "queued", duplicate: nativeRes === "duplicate", idempotencyKey, filename };
+        }
+        const localRes = enqueueLocal(idempotencyKey, filename, doc);
+        if (localRes.queued) {
+          Promise.resolve().then(() => drainQueue()).catch(() => {
+          });
+        }
+        return __spreadProps(__spreadValues({}, localRes), { idempotencyKey, filename });
+      } catch (e) {
+        return { queued: false, error: e.message };
+      }
+    }
+    async function sendTestEmail(state) {
+      const status = getStatus();
+      const nowMs = Date.now();
+      const filename = buildBackupFilename(nowMs, "test");
+      const sampleDoc = buildTargetBackup(state, { now: nowMs, reason: "test-email", includeHistory: false });
+      if (hasNativeEmailBridge()) {
+        validateConfig({
+          enabled: true,
+          recipient: status.recipient,
+          endpointUrl: status.endpointUrl,
+          sharedToken: "",
+          hasSavedToken: status.hasToken
+        }, { requireComplete: true });
+        getNative().sendTestEmailBackup(filename, JSON.stringify(sampleDoc));
+        return { ok: true, asyncNative: true };
+      }
+      const cfg = readJson(LS_CONFIG, {});
+      validateConfig(__spreadProps(__spreadValues({}, cfg), { hasSavedToken: false }), { requireComplete: true });
+      const meta = readJson(LS_META, {});
+      if (!getOnline()) {
+        const msg = "Device is offline. Connect to the internet to send a test email.";
+        meta.lastError = msg;
+        meta.lastAttemptAt = nowMs;
+        writeJson(LS_META, meta);
+        onStatusChange(getStatus());
+        return { ok: false, error: msg };
+      }
+      const res = await postJsonHttps(cfg.endpointUrl, {
+        action: "test",
+        token: cfg.sharedToken,
+        recipient: cfg.recipient,
+        filename,
+        backup: sampleDoc
+      });
+      if (res.ok) {
+        meta.lastTestAt = Date.now();
+        meta.lastAttemptAt = Date.now();
+        meta.lastError = "";
+      } else {
+        meta.lastAttemptAt = Date.now();
+        meta.lastError = res.error;
+      }
+      writeJson(LS_META, meta);
+      onStatusChange(getStatus());
+      return res;
+    }
+    async function sendBackupNow(state) {
+      const status = getStatus();
+      const nowMs = Date.now();
+      const filename = buildBackupFilename(nowMs, "manual");
+      const doc = buildTargetBackup(state, { now: nowMs, reason: "manual-send", includeHistory: status.includeHistory });
+      if (hasNativeEmailBridge()) {
+        validateConfig({
+          enabled: true,
+          recipient: status.recipient,
+          endpointUrl: status.endpointUrl,
+          sharedToken: "",
+          hasSavedToken: status.hasToken
+        }, { requireComplete: true });
+        getNative().sendEmailBackupNow(filename, JSON.stringify(doc));
+        return { ok: true, asyncNative: true };
+      }
+      const cfg = readJson(LS_CONFIG, {});
+      validateConfig(__spreadProps(__spreadValues({}, cfg), { hasSavedToken: false }), { requireComplete: true });
+      if (!getOnline()) {
+        enqueueLocal("manual:" + nowMs, filename, doc);
+        const meta2 = readJson(LS_META, {});
+        meta2.lastError = "Offline — manual backup queued and will send when connected.";
+        meta2.lastAttemptAt = nowMs;
+        writeJson(LS_META, meta2);
+        onStatusChange(getStatus());
+        return { ok: false, queuedOffline: true, error: meta2.lastError };
+      }
+      const res = await postJsonHttps(cfg.endpointUrl, {
+        action: "backup",
+        token: cfg.sharedToken,
+        recipient: cfg.recipient,
+        filename,
+        backup: doc
+      });
+      const meta = readJson(LS_META, {});
+      if (res.ok) {
+        meta.lastSuccessAt = Date.now();
+        meta.lastFilename = filename;
+        meta.lastAttemptAt = Date.now();
+        meta.lastError = "";
+        writeJson(LS_META, meta);
+        if ((readJson(LS_QUEUE, []) || []).length > 0) {
+          await drainQueue();
+        }
+      } else {
+        meta.lastAttemptAt = Date.now();
+        meta.lastError = res.error;
+        writeJson(LS_META, meta);
+      }
+      onStatusChange(getStatus());
+      return res;
+    }
+    return {
+      getStatus,
+      saveConfig,
+      enqueueCommittedSession,
+      drainQueue,
+      retryPending: drainQueue,
+      sendTestEmail,
+      sendBackupNow
+    };
+  }
+  const api = {
+    FORMAT,
+    SCHEMA_VERSION,
+    MAX_QUEUE_ITEMS,
+    buildBackupFilename,
+    isValidEmail,
+    isValidHttpsUrl,
+    validateConfig,
+    classifyTarget,
+    buildTargetBackup,
+    validateTargetBackup,
+    parseTargetBackup,
+    applyTargetBackup,
+    createController
+  };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  if (root) root.ForgeBackup = api;
+})(typeof window !== "undefined" ? window : globalThis);
+(function(root) {
+  "use strict";
   const native = typeof root.Native !== "undefined";
   const store = { native, error: null, locked: false, diagnosis: null, rawUnreadable: null, migratedFrom: null, state: null };
   const CURRENT = "forge.workout.v1", PREVIOUS = "forge.workout.v1.previous", QUARANTINE = "forge.workout.v1.quarantine";
@@ -1704,7 +2401,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 })(window);
 (function(root) {
   "use strict";
-  const E = root.ForgeEngine, Store = root.ForgeStore, Seed = root.ForgeSeed;
+  const E = root.ForgeEngine, Store = root.ForgeStore, Seed = root.ForgeSeed, BackupLib = root.ForgeBackup;
   const paths = {
     home: "M3 10.5 12 3l9 7.5M5 9v11h5v-6h4v6h5V9",
     workout: "M3 9v6m3-9v12m12-12v12m3-9v6M6 12h12",
@@ -1733,6 +2430,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     bell: "M18 8a6 6 0 0 0-12 0v7l-2 3h16l-2-3zM10 21h4",
     download: "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
     upload: "M12 16V4m-5 5 5-5 5 5M4 16v5h16v-5",
+    mail: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 2 8 6 8-6",
     search: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15m5.5 13 5 5",
     info: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 11v6m0-10h.01",
     trophy: "M7 3h10v7a5 5 0 0 1-10 0zM7 5H3v3a4 4 0 0 0 4 4m10-7h4v3a4 4 0 0 1-4 4M12 15v6m-4 0h8",
@@ -1746,7 +2444,15 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     shoulders: "M5 19v-8l-2-3 4-4h3m4 0h3l4 4-2 3v8M8 4l4 5 4-5M8 12h8m-4-3v10",
     grip: "M5 13V8a2 2 0 0 1 4 0v6-9a2 2 0 0 1 4 0v9-7a2 2 0 0 1 4 0v7-4a2 2 0 0 1 4 0v7c0 4-4 6-8 6-5 0-7-2-9-5l-2-4a2 2 0 0 1 3-2l3 3"
   };
-  const A = { E, Store, Seed, pages: {}, ui: { route: Store.state.session ? "session" : "today", planned: null, libraryBlock: "all", search: "", showSubs: false, showArchived: false, progressExercise: "bench-press", chartMode: "weight", previewBlock: "all", calendar: /* @__PURE__ */ new Date(), historyDate: null, modal: null, lastCommitted: null, reviewed: false }, s: () => Store.state };
+  const A = { E, Store, Seed, BackupLib, pages: {}, ui: { route: Store.state.session ? "session" : "today", planned: null, libraryBlock: "all", search: "", showSubs: false, showArchived: false, progressExercise: "bench-press", chartMode: "weight", previewBlock: "all", calendar: /* @__PURE__ */ new Date(), historyDate: null, modal: null, lastCommitted: null, reviewed: false }, s: () => Store.state };
+  A.Backup = BackupLib.createController({
+    onStatusChange: () => {
+      var _a;
+      if (A.ui.route === "settings" && !A.ui.modal && !["INPUT", "TEXTAREA"].includes((_a = document.activeElement) == null ? void 0 : _a.tagName)) {
+        A.render();
+      }
+    }
+  });
   A.escape = (v) => String(v != null ? v : "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   A.icon = (name, cls = "") => '<svg class="icon '.concat(cls, '" viewBox="0 0 24 24" aria-hidden="true"><path d="').concat(paths[name] || paths.workout, '"/></svg>');
   A.kg = (v) => v === null || v === void 0 ? "—" : Number(v).toLocaleString(void 0, { maximumFractionDigits: 2 });
@@ -1969,8 +2675,12 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   };
   A.pages.settings = () => {
     const s = A.s(), cfg = s.settings, permissions = A.Store.permissions();
+    const eb = A.Backup ? A.Backup.getStatus() : { enabled: false, recipient: "", endpointUrl: "", hasToken: false, includeHistory: false, pendingCount: 0, lastSuccessAt: 0, lastError: "" };
+    const lastBackupText = eb.lastSuccessAt ? A.date(eb.lastSuccessAt, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "Never sent yet";
+    const queueStateText = eb.pendingCount > 0 ? eb.pendingCount + " queued" + (eb.lastError ? " · waiting to retry" : "") : eb.lastError ? "Last attempt failed" : "Idle · up to date";
+    const emailCard = '<section class="card" id="email-backup-card"><div class="between wrap"><div class="card-title" style="margin-bottom:0">'.concat(I("mail"), '<h3>Email target backups</h3></div><button class="link-btn" data-action="email-backup-guide">Setup guide ').concat(I("arrow", "sm"), '</button></div><p class="card-desc" style="margin-top:8px">Automatically email a versioned JSON backup of your exercise targets to your Gmail after every committed workout via your own Google Apps Script.</p><div class="summary-values" style="margin-bottom:14px"><div class="summary-line"><span>Auto-backup</span><strong id="email-backup-status-mode">').concat(eb.enabled ? "Enabled" : "Off", '</strong></div><div class="summary-line"><span>Last successful backup</span><strong id="email-backup-last-success">').concat(h(lastBackupText), '</strong></div><div class="summary-line"><span>Queue status</span><strong id="email-backup-queue-status">').concat(h(queueStateText), "</strong></div></div>").concat(eb.lastError ? '<div class="notice" id="email-backup-error" style="margin-bottom:14px;overflow-wrap:anywhere">'.concat(h(eb.lastError), "</div>") : "", '<div class="stack" style="gap:12px"><label class="check-label"><input type="checkbox" id="email-backup-enabled" ').concat(eb.enabled ? "checked" : "", '>Auto-email after every committed workout</label><label class="check-label"><input type="checkbox" id="email-backup-history" ').concat(eb.includeHistory ? "checked" : "", '>Include workout session history in email backup</label><label style="display:block;min-width:0"><span class="field-label">Recipient Gmail address</span><input type="email" id="email-backup-recipient" value="').concat(h(eb.recipient), '" maxlength="254" placeholder="you@gmail.com" autocomplete="off"></label><label style="display:block;min-width:0"><span class="field-label">Apps Script Web App URL (https://)</span><input type="url" id="email-backup-url" value="').concat(h(eb.endpointUrl), '" maxlength="2048" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off"></label><label style="display:block;min-width:0"><span class="field-label">Shared secret token</span><input type="password" id="email-backup-token" value="" maxlength="512" placeholder="').concat(eb.hasToken ? "Saved on device · enter new token to replace" : "Minimum 8 characters", '" autocomplete="new-password"></label></div><div class="setting-save" style="margin-top:14px"><button class="btn secondary sm full" data-action="save-email-backup">Save email settings ').concat(I("check", "sm"), '</button></div><div class="backup-buttons" style="margin-top:10px"><button class="btn ghost" data-action="email-backup-test">Test email</button><button class="btn secondary" data-action="email-backup-send-now">Send backup now</button>').concat(eb.pendingCount > 0 || eb.lastError ? '<button class="btn ghost" data-action="email-backup-retry">Retry ('.concat(eb.pendingCount, ")</button>") : "", '</div><hr class="card-rule"><div class="stack" style="gap:8px"><div><strong>Target-only JSON backup</strong><p class="form-hint" style="margin:4px 0 0">Restores manual &amp; automatic exercise targets by ID (after saving a safety snapshot) without overwriting workout history or app settings.</p></div><div class="backup-buttons"><button class="btn ghost" data-action="export-target-backup">').concat(I("download", "sm"), 'Export targets</button><button class="btn ghost" data-action="import-target-backup">').concat(I("upload", "sm"), "Restore targets</button></div></div></section>");
     const num = (id, label, desc, min, max) => '<div class="setting-row"><div><strong>'.concat(label, "</strong><small>").concat(desc, '</small></div><input type="number" id="setting-').concat(id, '" value="').concat(cfg[id], '" min="').concat(min, '" max="').concat(max, '" inputmode="numeric" aria-label="').concat(label, '"></div>');
-    return header("Set it up your way.", "Built for your equipment, your schedule, and your next rep.", "", "THE DETAILS THAT MATTER") + '<div class="settings-grid"><div class="stack"><section class="card"><div class="card-title">'.concat(I("timer"), '<h3>Rest & transitions</h3></div><p class="card-desc">Heavy 6–10-rep lifts default to 150 seconds. Each exercise can override this global default.</p>').concat(num("rest", "Default rest", "Seconds · used without an exercise override", 0, 1800)).concat(num("transition", "Superset transition", "Seconds between exercises A and B", 0, 120)).concat(num("warmupRest", "Warm-up rest", "Seconds after each ramp set", 0, 300), '<div class="setting-save"><button class="btn secondary sm" data-action="save-timers">Save timer defaults ').concat(I("check", "sm"), "</button></div>").concat(A.switch("sound", "Completion sound", "A short two-tone cue when your timer ends.")).concat(A.switch("vibrate", "Completion vibration", "Feel the cue without watching the screen.")).concat(A.switch("keepAwake", "Keep screen awake", "On while a session is active and Forge is open."), '<button class="link-btn" data-action="test-alert">').concat(I("bell", "sm"), 'Test completion alert</button></section><section class="card"><div class="card-title">').concat(I("layers"), '<h3>Training preferences</h3></div><p class="card-desc">Small details that keep the session moving.</p>').concat(A.switch("warmups", "Warm-up ramps", "3 loadable ramp sets before the five main compounds.")).concat(A.switch("triples", "Allow triple sets", "Only if every pair in the triple is compatible.")).concat(A.switch("effort", "Optional effort rating", "Log 0, 1, 2, or 3+ reps left after a working set.")).concat(num("safeJump", "Safe-jump cap", "Maximum suggested increase in percent", 1, 100)).concat(num("stallSessions", "Stall window", "Complete sessions with no improvement", 2, 20), '<div class="setting-save"><button class="btn secondary sm" data-action="save-progression">Save progression preferences</button></div></section><section class="card"><div class="card-title">').concat(I("swap"), '<h3>Pairing rules</h3></div><p class="card-desc">Forge follows your table, not guesses about muscles. Substitutes inherit their source exercise’s group. Deadlift, Squats, and Farmer Carries remain solo.</p><button class="btn ghost full" data-action="pairing">').concat(I("layers", "sm"), 'Edit allowed pairings</button></section></div><div class="stack"><section class="card"><div class="card-title">').concat(I("workout"), '<h3>Your loadable weights</h3></div><p class="card-desc">Every target rounds to weights you actually have. Dumbbell weights are per hand; barbell plates are entered as pairs.</p><div class="summary-values"><div class="summary-line"><span>Bar weight</span><strong>').concat(A.kg(cfg.barWeight), ' kg</strong></div><div class="summary-line"><span>Plate denominations</span><strong>').concat(cfg.plates.length, '</strong></div><div class="summary-line"><span>Dumbbell options</span><strong>').concat(cfg.dumbbells.length, '</strong></div><div class="summary-line"><span>Cable stack options</span><strong>').concat(cfg.cables.length, '</strong></div></div><button class="btn ghost full" data-action="equipment">').concat(I("edit", "sm"), 'Configure equipment</button></section><section class="card"><div class="card-title">').concat(I("bell"), '<h3>Training reminders</h3></div><p class="card-desc">Optional local notifications. No messages, no server. ').concat(A.Store.native ? "" : "Android APK required for reliable reminders.", '</p><div class="reminder-days">').concat([1, 2, 3, 4, 5, 6, 0].map((d, i) => '<button class="reminder-day '.concat(cfg.reminders.days.includes(d) ? "selected" : "", '" data-action="reminder-day" data-day="').concat(d, '" aria-label="').concat(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i], '">').concat(["M", "T", "W", "T", "F", "S", "S"][i], "</button>")).join(""), '</div><label class="field-label" for="reminder-time">Local time</label><input type="time" id="reminder-time" value="').concat(cfg.reminders.time, '"><p class="form-hint">').concat(cfg.reminders.days.length ? cfg.reminders.days.length + " day(s) selected." : "Off. Select a day to enable.", '</p></section><section class="card"><div class="card-title">').concat(I("shield"), '<h3>Background readiness</h3></div><p class="card-desc">').concat(A.Store.native ? "A native foreground timer and wake lock keep countdowns running with the screen off. An exact alarm is a process-kill fallback." : "This browser is an interactive preview. Install the APK for native screen-off timers, sound, vibration, and scheduled reminders.", '</p><div class="setting-row"><div><strong>Notifications</strong><small>').concat(permissions.notifications ? "Allowed" : "Allow for timer status and reminders", '</small></div><button class="btn ghost sm" data-action="notification-permission">').concat(permissions.notifications ? "Review" : "Allow", '</button></div><div class="setting-row"><div><strong>Exact alarm fallback</strong><small>').concat(permissions.exact ? "Allowed" : "Recommended for timer recovery if Android kills the app", '</small></div><button class="btn ghost sm" data-action="alarm-permission">').concat(permissions.exact ? "Review" : "Allow", '</button></div><p class="form-hint">Android “Force stop” disables timers and reminders. Some manufacturers require unrestricted battery use; test one timer with the screen off.</p></section><section class="card"><div class="card-title">').concat(I("download"), '<h3>Backup & restore</h3></div><p class="card-desc">Your entire workspace in one JSON file: exercises, settings, targets, every set, and your active session. Keep a copy somewhere safe.</p><div class="backup-buttons"><button class="btn secondary" data-action="export">').concat(I("download", "sm"), 'Export JSON</button><button class="btn ghost" data-action="import">').concat(I("upload", "sm"), 'Restore JSON</button></div><hr class="card-rule"><div class="between"><div class="grow"><strong>Previous workspace</strong><small>The state saved just before your latest save, kept on this device only.</small></div><button class="btn ghost sm" data-action="recover-previous">').concat(I("undo", "sm"), 'Inspect</button></div></section><section class="card"><div class="card-title">').concat(I("info"), '<h3>Forge 1.0</h3></div><p class="card-desc">Personal-use training. No network permission, login, advertising, or analytics. Android stores data in private SQLite. Browser preview uses this browser’s local storage.</p><button class="link-btn" data-action="help">How progression works ').concat(I("arrow", "sm"), "</button></section></div></div>");
+    return header("Set it up your way.", "Built for your equipment, your schedule, and your next rep.", "", "THE DETAILS THAT MATTER") + '<div class="settings-grid"><div class="stack"><section class="card"><div class="card-title">'.concat(I("timer"), '<h3>Rest & transitions</h3></div><p class="card-desc">Heavy 6–10-rep lifts default to 150 seconds. Each exercise can override this global default.</p>').concat(num("rest", "Default rest", "Seconds · used without an exercise override", 0, 1800)).concat(num("transition", "Superset transition", "Seconds between exercises A and B", 0, 120)).concat(num("warmupRest", "Warm-up rest", "Seconds after each ramp set", 0, 300), '<div class="setting-save"><button class="btn secondary sm" data-action="save-timers">Save timer defaults ').concat(I("check", "sm"), "</button></div>").concat(A.switch("sound", "Completion sound", "A short two-tone cue when your timer ends.")).concat(A.switch("vibrate", "Completion vibration", "Feel the cue without watching the screen.")).concat(A.switch("keepAwake", "Keep screen awake", "On while a session is active and Forge is open."), '<button class="link-btn" data-action="test-alert">').concat(I("bell", "sm"), 'Test completion alert</button></section><section class="card"><div class="card-title">').concat(I("layers"), '<h3>Training preferences</h3></div><p class="card-desc">Small details that keep the session moving.</p>').concat(A.switch("warmups", "Warm-up ramps", "3 loadable ramp sets before the five main compounds.")).concat(A.switch("triples", "Allow triple sets", "Only if every pair in the triple is compatible.")).concat(A.switch("effort", "Optional effort rating", "Log 0, 1, 2, or 3+ reps left after a working set.")).concat(num("safeJump", "Safe-jump cap", "Maximum suggested increase in percent", 1, 100)).concat(num("stallSessions", "Stall window", "Complete sessions with no improvement", 2, 20), '<div class="setting-save"><button class="btn secondary sm" data-action="save-progression">Save progression preferences</button></div></section><section class="card"><div class="card-title">').concat(I("swap"), '<h3>Pairing rules</h3></div><p class="card-desc">Forge follows your table, not guesses about muscles. Substitutes inherit their source exercise’s group. Deadlift, Squats, and Farmer Carries remain solo.</p><button class="btn ghost full" data-action="pairing">').concat(I("layers", "sm"), 'Edit allowed pairings</button></section></div><div class="stack"><section class="card"><div class="card-title">').concat(I("workout"), '<h3>Your loadable weights</h3></div><p class="card-desc">Every target rounds to weights you actually have. Dumbbell weights are per hand; barbell plates are entered as pairs.</p><div class="summary-values"><div class="summary-line"><span>Bar weight</span><strong>').concat(A.kg(cfg.barWeight), ' kg</strong></div><div class="summary-line"><span>Plate denominations</span><strong>').concat(cfg.plates.length, '</strong></div><div class="summary-line"><span>Dumbbell options</span><strong>').concat(cfg.dumbbells.length, '</strong></div><div class="summary-line"><span>Cable stack options</span><strong>').concat(cfg.cables.length, '</strong></div></div><button class="btn ghost full" data-action="equipment">').concat(I("edit", "sm"), 'Configure equipment</button></section><section class="card"><div class="card-title">').concat(I("bell"), '<h3>Training reminders</h3></div><p class="card-desc">Optional local notifications. No messages, no server. ').concat(A.Store.native ? "" : "Android APK required for reliable reminders.", '</p><div class="reminder-days">').concat([1, 2, 3, 4, 5, 6, 0].map((d, i) => '<button class="reminder-day '.concat(cfg.reminders.days.includes(d) ? "selected" : "", '" data-action="reminder-day" data-day="').concat(d, '" aria-label="').concat(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i], '">').concat(["M", "T", "W", "T", "F", "S", "S"][i], "</button>")).join(""), '</div><label class="field-label" for="reminder-time">Local time</label><input type="time" id="reminder-time" value="').concat(cfg.reminders.time, '"><p class="form-hint">').concat(cfg.reminders.days.length ? cfg.reminders.days.length + " day(s) selected." : "Off. Select a day to enable.", '</p></section><section class="card"><div class="card-title">').concat(I("shield"), '<h3>Background readiness</h3></div><p class="card-desc">').concat(A.Store.native ? "A native foreground timer and wake lock keep countdowns running with the screen off. An exact alarm is a process-kill fallback." : "This browser is an interactive preview. Install the APK for native screen-off timers, sound, vibration, and scheduled reminders.", '</p><div class="setting-row"><div><strong>Notifications</strong><small>').concat(permissions.notifications ? "Allowed" : "Allow for timer status and reminders", '</small></div><button class="btn ghost sm" data-action="notification-permission">').concat(permissions.notifications ? "Review" : "Allow", '</button></div><div class="setting-row"><div><strong>Exact alarm fallback</strong><small>').concat(permissions.exact ? "Allowed" : "Recommended for timer recovery if Android kills the app", '</small></div><button class="btn ghost sm" data-action="alarm-permission">').concat(permissions.exact ? "Review" : "Allow", '</button></div><p class="form-hint">Android “Force stop” disables timers and reminders. Some manufacturers require unrestricted battery use; test one timer with the screen off.</p></section>').concat(emailCard, '<section class="card"><div class="card-title">').concat(I("download"), '<h3>Backup & restore</h3></div><p class="card-desc">Your entire workspace in one JSON file: exercises, settings, targets, every set, and your active session. Keep a copy somewhere safe.</p><div class="backup-buttons"><button class="btn secondary" data-action="export">').concat(I("download", "sm"), 'Export JSON</button><button class="btn ghost" data-action="import">').concat(I("upload", "sm"), 'Restore JSON</button></div><hr class="card-rule"><div class="between"><div class="grow"><strong>Previous workspace</strong><small>The state saved just before your latest save, kept on this device only.</small></div><button class="btn ghost sm" data-action="recover-previous">').concat(I("undo", "sm"), 'Inspect</button></div></section><section class="card"><div class="card-title">').concat(I("info"), '<h3>Forge 1.0</h3></div><p class="card-desc">Personal-use training. No login, advertising, or analytics. Android stores data in private SQLite with optional HTTPS-only target backup to your own Apps Script.</p><button class="link-btn" data-action="help">How progression works ').concat(I("arrow", "sm"), "</button></section></div></div>");
   };
 })(window);
 (function(root) {
@@ -2142,11 +2852,22 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     A.dialog("history", A.fullDate(sess.startedAt), '<div class="notice info" style="margin-bottom:18px">'.concat(sess.records.filter((r) => !r.warmup).length, " working sets · ").concat(A.actualMinutes(sess.durationSeconds), " min actual / ~").concat(A.minutes(sess.estimateSeconds), " min estimated · ~").concat(A.savedMinutes(Math.max(0, sess.straightSeconds - sess.estimateSeconds)), " min planned superset saving. Actual savings are not directly measurable.</div>").concat(editing ? '<div class="form-grid"><label><span class="field-label">Session started</span><input id="history-date-edit" type="datetime-local" value="'.concat(datetime, '" max="').concat(maxDatetime, '"></label><label><span class="field-label">Duration · minutes</span><input id="history-duration" type="number" min="0" max="1440" step=".1" value="').concat(Math.round(sess.durationSeconds / 6) / 10, '"></label></div>') : "", '<div style="margin-top:15px">').concat(rows, '</div><div class="form-row" style="margin-top:20px"><label class="field-label">Session notes</label>').concat(editing ? '<textarea id="history-session-note">'.concat(h(sess.note), "</textarea>") : '<p class="intro">'.concat(sess.note ? h(sess.note) : "No session note.", "</p>"), "</div>"), editing ? close + '<button class="btn primary" data-action="save-history">Save changes ' + I("check", "sm") + "</button>" : '<button class="btn ghost" data-action="history-edit" data-id="'.concat(id, '">').concat(I("edit", "sm"), 'Edit this session</button><button class="btn primary" data-action="close-modal">Done</button>'), { id, editing }, true);
   };
   A.previewInfo = () => A.dialog("info", "The same app. Native where it matters.", '<p class="intro">This is the fully interactive browser preview of Forge. Try planning, logging, editing, charts, and JSON backups. Preview data stays in this browser.</p><div class="notice info">The Android APK adds private SQLite storage, a foreground rest-timer service, screen-off alarms, sound, vibration, local reminders, and Android’s file picker.</div><p class="intro" style="margin-top:18px">Browser tabs may be suspended in the background. For the gym, install the APK; do not rely on this preview for a screen-off timer. Export a JSON backup here if you want to move your preview data to Android.</p>', '<button class="btn primary" data-action="close-modal">Got it '.concat(I("check", "sm"), "</button>"));
+  A.openEmailBackupGuide = () => A.dialog("email-guide", "One-time Gmail backup setup.", '<div class="stack"><div><h3>1. Create your Apps Script</h3><p class="form-hint">In any browser signed into Gmail, open <b>script.google.com</b> → New project, paste <code>google-apps-script/Code.gs</code> from this repository, and save.</p></div><div><h3>2. Set your secret token</h3><p class="form-hint">In Project Settings → Script Properties, add <code>FORGE_BACKUP_TOKEN</code> with a random secret (at least 16 characters) and optionally <code>ALLOWED_RECIPIENT</code> with your Gmail address.</p></div><div><h3>3. Deploy &amp; authorize once</h3><p class="form-hint">Click Deploy → New deployment → Web app → Execute as <b>Me</b>, Who has access <b>Anyone</b>. Authorize once in your browser and copy the <code>https://script.google.com/macros/s/.../exec</code> URL.</p></div><div><h3>4. Connect in Forge</h3><p class="form-hint">Paste your Gmail address, Web App URL, and shared token in Settings → Email target backups, save, and tap <b>Test email</b>. No Google Drive app, SMTP, App Password, or 2-Step Verification is needed.</p></div><div class="notice info">Your token is stored only in private device storage (never exported in backup files) and sent exclusively over HTTPS.</div></div>', '<button class="btn primary" data-action="close-modal">Got it '.concat(I("check", "sm"), "</button>"), {}, true);
+  A.openTargetRestoreModal = (rawText) => {
+    try {
+      const doc = A.BackupLib.parseTargetBackup(rawText);
+      const preview = A.BackupLib.applyTargetBackup(A.s(), doc);
+      const skippedNote = preview.skippedUnknownExercises.length ? '<div class="notice" style="margin-top:14px">'.concat(preview.skippedUnknownExercises.length, " unknown/removed exercise(s) in the backup will be safely skipped: ").concat(h(preview.skippedUnknownExercises.slice(0, 5).map((x) => x.name || x.exerciseId).join(", ")), ".</div>") : "";
+      A.dialog("restore-targets", "Restore targets from backup?", '<p class="intro">This restores exercise target weights and reps by exercise ID. Your workout history, body-weight log, and app settings remain <b>untouched</b>, and Forge saves your current workspace to <b>Previous workspace</b> first.</p><div class="summary-values"><div class="summary-line"><span>Backup created</span><strong>'.concat(h(A.date(Date.parse(doc.createdAt), { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })), '</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>').concat(preview.restoredManual, '</strong></div><div class="summary-line"><span>Configured automatic targets</span><strong>').concat(preview.restoredAutomatic, '</strong></div><div class="summary-line"><span>Default / unconfigured</span><strong>').concat(preview.restoredDefaults, '</strong></div><div class="summary-line"><span>Skipped unknown exercises</span><strong>').concat(preview.skippedUnknownExercises.length, "</strong></div></div>").concat(skippedNote), "".concat(close, '<button class="btn primary" data-action="restore-targets-confirm">Restore targets ').concat(I("check", "sm"), "</button>"), { doc }, true);
+    } catch (e) {
+      A.toast("Target restore rejected: " + e.message, 8e3);
+    }
+  };
   A.help = () => A.dialog("help", "A clear next step.", '<div class="stack"><div><h3>Double progression</h3><p class="form-hint">Reach the range ceiling on every working set at the target load, then review a higher load and reset to the range bottom. Otherwise, keep the load and build reps.</p></div><div><h3>Safe, loadable jumps</h3><p class="form-hint">Raises fit both your increment and the default 5% cap. Beat the ceiling by 2+ on every set for a double increment. If your smallest available step is too large, the app holds and lets you override manually.</p></div><div><h3>Effort & failure</h3><p class="form-hint">0 RIR at the ceiling holds the load for one more session. Miss the minimum on at least half of your sets twice consecutively for a 10% deload suggestion. Incomplete, skipped, substituted-original, and warm-up sets never cause a penalty.</p></div><div><h3>Timed & bodyweight work</h3><p class="form-hint">Timed holds build by 5 seconds until their ceiling, then suggest load or a harder variation. Farmer Carries raise load after all 40-second sets. Bodyweight work tracks attempts and successes; added-load raises use total body load when a weigh-in exists.</p></div><div><h3>You’re in charge</h3><p class="form-hint">COMMIT saves the session and generates Raise? / To? suggestions. Accept or edit each target in Progress. Nothing silently raises your weight. Charts are training estimates, not medical advice.</p></div></div>', '<button class="btn primary" data-action="close-modal">Back to training '.concat(I("arrow", "sm"), "</button>"));
 })(window);
 (function(root) {
   "use strict";
-  var _a;
+  var _a, _b;
   const A = root.ForgeApp, E = A.E, h = A.escape, I = A.icon;
   const $ = (id) => document.getElementById(id);
   const n = (id, min, max, integer = false) => {
@@ -2300,6 +3021,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     sess.pendingLogId = null;
   };
   const commitActual = () => {
+    var _a2, _b2;
     const sess = A.s().session;
     if (!sess) return;
     confirmPending();
@@ -2314,6 +3036,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (first) A.ui.progressExercise = first.exerciseId;
     A.save();
     A.screenAwake();
+    try {
+      (_b2 = (_a2 = A.Backup) == null ? void 0 : _a2.enqueueCommittedSession) == null ? void 0 : _b2.call(_a2, A.s(), done);
+    } catch (err) {
+    }
     A.navigate("progress");
     A.toast("COMMITTED. Every set is saved.");
   };
@@ -2399,7 +3125,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     },
     "salvage-preview": () => A.openSalvagePreview(),
     "salvage-confirm": () => {
-      var _a2, _b, _c;
+      var _a2, _b2, _c;
       try {
         if (!A.Store.rawUnreadable) throw new Error("No raw workspace available to recover.");
         const plan = E.salvageWorkspace(A.Store.rawUnreadable);
@@ -2410,7 +3136,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         A.ui.lastCommitted = null;
         A.ui.progressExercise = ((_a2 = persisted.exercises[0]) == null ? void 0 : _a2.id) || "bench-press";
         syncReminders();
-        if ((_b = persisted.session) == null ? void 0 : _b.timer) A.scheduleTimer();
+        if ((_b2 = persisted.session) == null ? void 0 : _b2.timer) A.scheduleTimer();
         if ((_c = persisted.session) == null ? void 0 : _c.workTimer) A.scheduleWorkTimer();
         A.close();
         A.navigate(persisted.session ? "session" : "today");
@@ -2775,9 +3501,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     "target-edit": (d) => A.openTarget(d.id),
     "suggestion-edit": (d) => A.openTarget(d.id, true),
     "save-target": () => {
-      var _a2, _b, _c, _d;
+      var _a2, _b2, _c, _d;
       const s = A.s(), e = E.ex(s, A.ui.modal.data.id);
-      const weight = (_b = (_a2 = $("target-weight")) == null ? void 0 : _a2.value.trim()) != null ? _b : "", reps = (_d = (_c = $("target-reps")) == null ? void 0 : _c.value.trim()) != null ? _d : "";
+      const weight = (_b2 = (_a2 = $("target-weight")) == null ? void 0 : _a2.value.trim()) != null ? _b2 : "", reps = (_d = (_c = $("target-reps")) == null ? void 0 : _c.value.trim()) != null ? _d : "";
       if (weight === "" || reps === "") throw new Error("Enter both a weight and a " + (e.type === "timed" ? "duration in seconds" : "rep target") + ".");
       const result = E.setTarget(s, e, Number(weight), Number(reps));
       if (result.error) throw new Error(result.error);
@@ -3094,8 +3820,113 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       if (A.Store.native) root.Native.importBackup();
       else $("backup-file").click();
     },
+    "save-email-backup": () => {
+      var _a2, _b2, _c, _d, _e;
+      const enabled = !!((_a2 = $("email-backup-enabled")) == null ? void 0 : _a2.checked);
+      const includeHistory = !!((_b2 = $("email-backup-history")) == null ? void 0 : _b2.checked);
+      const recipient = ((_c = $("email-backup-recipient")) == null ? void 0 : _c.value) || "";
+      const endpointUrl = ((_d = $("email-backup-url")) == null ? void 0 : _d.value) || "";
+      const sharedToken = ((_e = $("email-backup-token")) == null ? void 0 : _e.value) || "";
+      A.Backup.saveConfig({ enabled, includeHistory, recipient, endpointUrl, sharedToken });
+      if ($("email-backup-token")) $("email-backup-token").value = "";
+      A.render();
+      A.toast(enabled ? "Email target backup settings saved and active." : "Email target backup settings saved (auto-send is off).", 5e3);
+    },
+    "email-backup-test": () => {
+      var _a2, _b2, _c, _d, _e;
+      if ($("email-backup-recipient") || $("email-backup-url") || $("email-backup-token")) {
+        const cur = A.Backup.getStatus();
+        const recipient = (_b2 = (_a2 = $("email-backup-recipient")) == null ? void 0 : _a2.value) != null ? _b2 : cur.recipient;
+        const endpointUrl = (_d = (_c = $("email-backup-url")) == null ? void 0 : _c.value) != null ? _d : cur.endpointUrl;
+        const sharedToken = ((_e = $("email-backup-token")) == null ? void 0 : _e.value) || "";
+        const enabled = $("email-backup-enabled") ? $("email-backup-enabled").checked : cur.enabled;
+        const includeHistory = $("email-backup-history") ? $("email-backup-history").checked : cur.includeHistory;
+        if (recipient.trim() || endpointUrl.trim() || sharedToken.trim()) {
+          A.Backup.saveConfig({ enabled, includeHistory, recipient, endpointUrl, sharedToken });
+          if ($("email-backup-token")) $("email-backup-token").value = "";
+        }
+      }
+      A.toast("Sending test email…", 3500);
+      Promise.resolve(A.Backup.sendTestEmail(A.s())).then((res) => {
+        if (res && res.asyncNative) return;
+        A.render();
+        if (res && res.ok) A.toast("Test email sent. Check your Gmail inbox.", 5500);
+        else A.toast("Test email failed: " + ((res == null ? void 0 : res.error) || "Unknown error"), 7500);
+      }).catch((e) => A.toast("Test email failed: " + e.message, 7500));
+    },
+    "email-backup-send-now": () => {
+      var _a2, _b2, _c, _d, _e;
+      if ($("email-backup-recipient") || $("email-backup-url") || $("email-backup-token")) {
+        const cur = A.Backup.getStatus();
+        const recipient = (_b2 = (_a2 = $("email-backup-recipient")) == null ? void 0 : _a2.value) != null ? _b2 : cur.recipient;
+        const endpointUrl = (_d = (_c = $("email-backup-url")) == null ? void 0 : _c.value) != null ? _d : cur.endpointUrl;
+        const sharedToken = ((_e = $("email-backup-token")) == null ? void 0 : _e.value) || "";
+        const enabled = $("email-backup-enabled") ? $("email-backup-enabled").checked : cur.enabled;
+        const includeHistory = $("email-backup-history") ? $("email-backup-history").checked : cur.includeHistory;
+        if (recipient.trim() || endpointUrl.trim() || sharedToken.trim()) {
+          A.Backup.saveConfig({ enabled, includeHistory, recipient, endpointUrl, sharedToken });
+          if ($("email-backup-token")) $("email-backup-token").value = "";
+        }
+      }
+      A.toast("Sending target backup…", 3500);
+      Promise.resolve(A.Backup.sendBackupNow(A.s())).then((res) => {
+        if (res && res.asyncNative) return;
+        A.render();
+        if (res && res.ok) A.toast("Target backup emailed to your inbox.", 5500);
+        else A.toast((res == null ? void 0 : res.queuedOffline) ? res.error : "Email backup failed: " + ((res == null ? void 0 : res.error) || "Unknown error"), 7500);
+      }).catch((e) => A.toast("Email backup failed: " + e.message, 7500));
+    },
+    "email-backup-retry": () => {
+      A.toast("Retrying queued email backup(s)…", 3500);
+      Promise.resolve(A.Backup.retryPending()).then((res) => {
+        if (res && res.delegatedToNative) return;
+        A.render();
+        if (res && res.ok) A.toast("Queued email backup(s) delivered.", 5500);
+        else A.toast("Retry incomplete: " + ((res == null ? void 0 : res.error) || "Still offline or rejected."), 7500);
+      }).catch((e) => A.toast("Retry failed: " + e.message, 7500));
+    },
+    "email-backup-guide": () => A.openEmailBackupGuide(),
+    "export-target-backup": () => {
+      A.captureLog();
+      A.save();
+      const status = A.Backup.getStatus();
+      const doc = A.BackupLib.buildTargetBackup(A.s(), { reason: "local-export", includeHistory: status.includeHistory });
+      const json = JSON.stringify(doc, null, 2);
+      const name = A.BackupLib.buildBackupFilename(Date.now());
+      if (A.Store.native) {
+        root.Native.exportBackup(json, name);
+        A.toast("Choose where to save your target backup.");
+      } else {
+        const url = URL.createObjectURL(new Blob([json], { type: "application/json" })), a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2e3);
+        A.toast("Target backup exported.");
+      }
+    },
+    "import-target-backup": () => {
+      if (A.Store.native && typeof root.Native.importTargetBackup === "function") root.Native.importTargetBackup();
+      else $("target-backup-file").click();
+    },
+    "restore-targets-confirm": () => {
+      try {
+        const doc = A.ui.modal.data.doc;
+        const applied = A.BackupLib.applyTargetBackup(A.s(), doc);
+        A.Store.replaceState(applied.state, { reason: "restore-target-backup" });
+        A.refreshPlanned();
+        A.close();
+        A.render();
+        const skipMsg = applied.skippedUnknownExercises.length ? " (" + applied.skippedUnknownExercises.length + " unknown exercise(s) skipped)" : "";
+        A.toast("Targets restored (" + applied.restoredManual + " manual, " + applied.restoredAutomatic + " automatic)" + skipMsg + ". Safety snapshot saved in Previous workspace.", 7500);
+      } catch (e) {
+        A.toast("Target restore failed: " + e.message + " Your current workspace is unchanged.", 9e3);
+      }
+    },
     "restore-confirm": () => {
-      var _a2, _b, _c;
+      var _a2, _b2, _c;
       try {
         const imported = E.clone(A.ui.modal.data.imported);
         if (((_a2 = imported.session) == null ? void 0 : _a2.timer) && imported.session.timer.deadline <= Date.now()) imported.session.timer = null;
@@ -3109,7 +3940,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         A.ui.lastCommitted = null;
         A.ui.progressExercise = persisted.exercises[0].id;
         syncReminders();
-        if ((_b = persisted.session) == null ? void 0 : _b.timer) A.scheduleTimer();
+        if ((_b2 = persisted.session) == null ? void 0 : _b2.timer) A.scheduleTimer();
         if ((_c = persisted.session) == null ? void 0 : _c.workTimer) A.scheduleWorkTimer();
         A.close();
         A.navigate(persisted.session ? "session" : "today");
@@ -3134,7 +3965,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   });
   document.addEventListener("change", (event) => {
-    var _a2;
+    var _a2, _b2;
     const el = event.target, s = A.s();
     try {
       if (el.id === "time-budget") {
@@ -3186,19 +4017,25 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         file.text().then(A.importData).catch((e) => A.toast(e.message));
         el.value = "";
       }
+      if (el.id === "target-backup-file" && ((_b2 = el.files) == null ? void 0 : _b2.length)) {
+        const file = el.files[0];
+        if (file.size > 16 * 1024 * 1024) throw new Error("Target backup exceeds the 16 MB limit.");
+        file.text().then(A.openTargetRestoreModal).catch((e) => A.toast(e.message));
+        el.value = "";
+      }
     } catch (e) {
       A.toast(e.message, 6e3);
     }
   });
   document.addEventListener("input", (event) => {
-    var _a2, _b;
+    var _a2, _b2;
     const el = event.target;
     if (el.id === "exercise-search") {
       const caret = el.selectionStart;
       A.ui.search = el.value;
       A.render();
       (_a2 = $("exercise-search")) == null ? void 0 : _a2.focus();
-      (_b = $("exercise-search")) == null ? void 0 : _b.setSelectionRange(caret, caret);
+      (_b2 = $("exercise-search")) == null ? void 0 : _b2.setSelectionRange(caret, caret);
     }
     if (["log-reps", "log-weight", "log-note", "log-failed"].includes(el.id)) {
       A.captureLog();
@@ -3271,7 +4108,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (timer.deadline <= Date.now()) expire();
   }, 250);
   A.syncNativeTimer = (text = null) => {
-    var _a2, _b;
+    var _a2, _b2;
     if (!A.Store.native || !root.Native.timerState) return;
     try {
       const status = JSON.parse(text || root.Native.timerState()), s = A.s();
@@ -3282,7 +4119,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         A.save();
         A.render();
       }
-      const w = (_b = s.session) == null ? void 0 : _b.workTimer;
+      const w = (_b2 = s.session) == null ? void 0 : _b2.workTimer;
       if (w && Number(status.workDelivered) === w.deadline) expireWork(true);
       else if (w && Number(status.workCancelled) === w.deadline) {
         s.session.workTimer = null;
@@ -3323,13 +4160,20 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   };
   root.onNativeImport = (text) => A.importData(text);
+  root.onNativeTargetBackupImport = (text) => A.openTargetRestoreModal(text);
+  root.onNativeEmailBackupStatus = () => {
+    if (A.ui.route === "settings" && !A.ui.modal) A.render();
+  };
   root.onNativeMessage = (text) => A.toast(text, 5e3);
   root.onNativePermissions = () => {
     if (A.ui.route === "settings" && !A.ui.modal) A.render();
   };
   root.onNativeResume = () => {
+    var _a2;
     A.screenAwake();
     A.syncNativeTimer();
+    if (((_a2 = A.Backup) == null ? void 0 : _a2.getStatus().pendingCount) > 0) Promise.resolve(A.Backup.retryPending()).catch(() => {
+    });
   };
   root.onNativeBack = () => {
     if (A.ui.modal) {
@@ -3346,6 +4190,11 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     return false;
   };
+  root.addEventListener("online", () => {
+    var _a2;
+    if (((_a2 = A.Backup) == null ? void 0 : _a2.getStatus().pendingCount) > 0) Promise.resolve(A.Backup.retryPending()).catch(() => {
+    });
+  });
   document.addEventListener("visibilitychange", () => {
     var _a2;
     if (document.visibilityState === "visible") {
@@ -3359,6 +4208,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   A.render();
   A.screenAwake();
   if (A.Store.native) syncReminders();
+  if (!A.Store.native && ((_a = A.Backup) == null ? void 0 : _a.getStatus().pendingCount) > 0) {
+    Promise.resolve(A.Backup.retryPending()).catch(() => {
+    });
+  }
   if (A.s().session) {
     A.syncNativeTimer();
     if (A.s().session.timer) {
@@ -3366,7 +4219,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       else A.scheduleTimer();
     }
     let workResumed = false;
-    const pendingWork = (_a = A.s().session) == null ? void 0 : _a.workTimer;
+    const pendingWork = (_b = A.s().session) == null ? void 0 : _b.workTimer;
     if (pendingWork) {
       if (pendingWork.deadline <= Date.now()) workResumed = expireWork(pendingWork.deadline < Date.now() - 2e3);
       else A.scheduleWorkTimer();
