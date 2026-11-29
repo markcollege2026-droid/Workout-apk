@@ -110,10 +110,11 @@ public class MainActivity extends Activity {
     private void message(String text) {callback("onNativeMessage",text);}
 
     final class WorkspaceDatabase extends SQLiteOpenHelper {
-        WorkspaceDatabase(){
+        WorkspaceDatabase(){ this("forge.sqlite"); }
+        WorkspaceDatabase(String name){
             // Android's default corruption handler may delete the DB and its sidecars.
             // Report the error to the recovery UI instead; do not repair or delete here.
-            super(MainActivity.this,"forge.sqlite",null,1, damaged -> Log.w("Forge","Workspace storage integrity error; original files retained"));
+            super(MainActivity.this,name,null,1, damaged -> Log.w("Forge","Workspace storage integrity error; original files retained"));
             setWriteAheadLoggingEnabled(true);
         }
         @Override public void onCreate(SQLiteDatabase db){

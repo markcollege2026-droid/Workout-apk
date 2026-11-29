@@ -244,7 +244,7 @@ const path=require('node:path');
   await expect(featurePage.locator('#modal-title')).toContainText('Restore the previous workspace');
   await expect(featurePage.locator('.modal-body')).toContainText('Saved');
   await featurePage.locator('[data-action="recover-confirm"]').click();
-  await expect(featurePage.locator('#toast')).toContainText('Previous workspace restored');
+  await expect(featurePage.locator('#toast')).toContainText('Workspace restored and saved');
   expect(await featurePage.evaluate(()=>ForgeEngine.validate(ForgeApp.s()))).toBe(true);
   check('The previous workspace can be inspected and restored from Settings');
   await featurePage.close();
