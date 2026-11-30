@@ -37,7 +37,7 @@ public class MainActivity extends Activity {
     private static WeakReference<MainActivity> current = new WeakReference<>(null);
     private WebView web;
     private WorkspaceDatabase db;
-    private String pendingExport;
+    private byte[] pendingExport;
     private final ExecutorService files = Executors.newSingleThreadExecutor();
     private static final int EXPORT=40, IMPORT=41, NOTIFICATIONS=42;
 
@@ -125,59 +125,129 @@ public class MainActivity extends Activity {
         @Override public void onUpgrade(SQLiteDatabase db,int oldV,int newV){
             throw new IllegalStateException("Unexpected workspace database schema");
         }
-        synchronized JSONObject row(int id) throws Exception {
-            SQLiteDatabase sql=getReadableDatabase();
-            String[] args={Integer.toString(id)};
-            // Read in chunks on one connection/transaction; a single large TEXT cell can
-            // exceed Android's CursorWindow although the saved workspace is valid JSON.
-            // On a read-only database Android cannot start this transaction; report a read
-            // failure without risking replacement, rather than treating it as an empty DB.
-            sql.beginTransactionNonExclusive();
-            try {
-                long size, modified;
-                try(Cursor c=sql.rawQuery("SELECT length(CAST(state AS BLOB)),modified FROM workspace WHERE id=?",args)){
-                    if(!c.moveToFirst())return new JSONObject().put("available",false);
-                    size=c.getLong(0);modified=c.getLong(1);
+        private static boolean table(SQLiteDatabase db,String name){
+            try(Cursor c=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",new String[]{name})){return c.moveToFirst();}
+        }
+        private static boolean hasRows(SQLiteDatabase db,String name){
+            if(!table(db,name))return false;
+            try(Cursor c=db.rawQuery("SELECT 1 FROM "+name+" LIMIT 1",null)){return c.moveToFirst();}
+        }
+        private static final class Raw {
+            final byte[] bytes; final long modified;
+            Raw(byte[] bytes,long modified){this.bytes=bytes;this.modified=modified;}
+            String text() throws Exception {return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();}
+            String identity() throws Exception {
+                return modified+":"+android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(bytes),android.util.Base64.NO_WRAP);
+            }
+        }
+        // All callers hold a transaction. Never fetch a potentially large cell into CursorWindow.
+        private Raw raw(SQLiteDatabase sql,String table,String key,long id){
+            String[] args={Long.toString(id)};
+            String where=" FROM "+table+" WHERE "+key+"=?";
+            long size,modified;
+            try(Cursor c=sql.rawQuery("SELECT length(CAST(state AS BLOB)),modified,typeof(modified)"+where,args)){
+                if(!c.moveToFirst())return null;
+                if(c.isNull(0)||!"integer".equals(c.getString(2)))throw new IllegalStateException("Unexpected workspace row");
+                size=c.getLong(0);modified=c.getLong(1);
+            }
+            if(size<0||size>64L*1024*1024)throw new IllegalStateException("Workspace exceeds the read limit");
+            ByteArrayOutputStream bytes=new ByteArrayOutputStream((int)size);
+            for(long offset=1;offset<=size;){
+                try(Cursor c=sql.rawQuery("SELECT substr(CAST(state AS BLOB),?,65536)"+where,new String[]{Long.toString(offset),args[0]})){
+                    if(!c.moveToFirst())throw new IllegalStateException("Workspace row not found");
+                    byte[] chunk=c.getBlob(0);
+                    if(chunk==null||chunk.length!=Math.min(65536,size-offset+1))throw new IllegalStateException("Workspace read was incomplete");
+                    bytes.write(chunk,0,chunk.length);offset+=chunk.length;
                 }
-                if(size>64L*1024*1024)throw new IllegalStateException("Workspace exceeds the read limit");
-                ByteArrayOutputStream bytes=new ByteArrayOutputStream((int)size);
-                for(long offset=1;offset<=size;){
-                    try(Cursor c=sql.rawQuery("SELECT substr(CAST(state AS BLOB),?,65536) FROM workspace WHERE id=?",new String[]{Long.toString(offset),args[0]})){
-                        if(!c.moveToFirst())throw new IllegalStateException("Workspace row not found");
-                        byte[] chunk=c.getBlob(0);
-                        if(chunk.length!=Math.min(65536,size-offset+1))throw new IllegalStateException("Workspace read was incomplete");
-                        bytes.write(chunk);offset+=chunk.length;
+            }
+            return new Raw(bytes.toByteArray(),modified);
+        }
+        private JSONObject envelope(Raw row) throws Exception {
+            JSONObject result=new JSONObject().put("available",row!=null);
+            return row==null?result:result.put("state",row.text()).put("modified",row.modified);
+        }
+        private static String identity(Raw r) throws Exception{return r==null?"absent":r.identity();}
+        private String revision(SQLiteDatabase sql,Raw current) throws Exception {
+            return identity(current)+"/"+identity(raw(sql,"workspace","id",2));
+        }
+        private boolean evidence(SQLiteDatabase sql){
+            return hasRows(sql,"workspace_recovery")||hasRows(sql,"workspace_archive");
+        }
+        synchronized JSONObject readWorkspace() throws Exception {
+            SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
+            try{
+                try(Cursor c=sql.rawQuery("SELECT 1 FROM workspace WHERE id NOT IN (1,2) LIMIT 1",null)){
+                    if(c.moveToFirst())throw new IllegalStateException("Unexpected workspace rows");
+                }
+                Raw current=raw(sql,"workspace","id",1);
+                return envelope(current).put("revision",revision(sql,current))
+                    .put("recovery",evidence(sql)||!rowEquals(sql,2,null));
+            }finally{sql.endTransaction();}
+        }
+        synchronized JSONObject row(int id) throws Exception {
+            SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
+            try{return envelope(raw(sql,"workspace","id",id));}finally{sql.endTransaction();}
+        }
+        synchronized org.json.JSONArray archives() throws Exception {
+            org.json.JSONArray result=new org.json.JSONArray();
+            SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
+            try{
+                for(String name:new String[]{"workspace_archive","workspace_recovery"}){
+                    if(!table(sql,name))continue;
+                    String operation=name.equals("workspace_archive")?"operation":"NULL";
+                    try(Cursor c=sql.rawQuery("SELECT rowid,saved_at,row_id,modified,"+operation+" FROM "+name+" ORDER BY rowid DESC",null)){
+                        while(c.moveToNext())result.put(new JSONObject().put("id",name+":"+c.getLong(0)).put("savedAt",c.getLong(1))
+                            .put("row",c.getInt(2)).put("modified",c.getLong(3)).put("operation",c.isNull(4)?"legacy":c.getString(4)));
                     }
                 }
-                String raw=StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString();
-                return new JSONObject().put("available",true).put("state",raw).put("modified",modified);
+                return result;
             }finally{sql.endTransaction();}
+        }
+        synchronized byte[] archiveBytes(String id){
+            if(id==null||!id.matches("workspace_(archive|recovery):[0-9]{1,19}"))throw new IllegalArgumentException("Invalid archive ID");
+            String[] parts=id.split(":");SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
+            try{
+                Raw r=raw(sql,parts[0],"rowid",Long.parseLong(parts[1]));
+                if(r==null)throw new IllegalStateException("Archive not found");
+                return r.bytes;
+            }finally{sql.endTransaction();}
+        }
+        private void archive(SQLiteDatabase sql,long now){
+            String operation=java.util.UUID.randomUUID().toString();
+            sql.execSQL("CREATE TABLE IF NOT EXISTS workspace_archive (operation TEXT NOT NULL,saved_at INTEGER NOT NULL,row_id INTEGER NOT NULL,state BLOB NOT NULL,modified INTEGER NOT NULL,UNIQUE(operation,row_id))");
+            sql.execSQL("INSERT INTO workspace_archive SELECT ?,?,id,CAST(state AS BLOB),modified FROM workspace WHERE id IN (1,2)",new Object[]{operation,now});
+            try(Cursor c=sql.rawQuery("SELECT (SELECT count(*) FROM workspace_archive WHERE operation=? AND saved_at=?)=(SELECT count(*) FROM workspace WHERE id IN (1,2)) AND NOT EXISTS(SELECT 1 FROM workspace w WHERE w.id IN (1,2) AND NOT EXISTS(SELECT 1 FROM workspace_archive a WHERE a.operation=? AND a.saved_at=? AND a.row_id=w.id AND a.modified=w.modified AND typeof(a.state)='blob' AND a.state=CAST(w.state AS BLOB)))",new String[]{operation,Long.toString(now),operation,Long.toString(now)})){
+                if(!c.moveToFirst()||c.getInt(0)!=1)throw new IllegalStateException("Safety archive verification failed. Nothing was replaced.");
+            }
         }
         private boolean rowEquals(SQLiteDatabase sql,int id,String expected){
             String key=Integer.toString(id);
             try(Cursor c=expected==null?sql.rawQuery("SELECT NOT EXISTS(SELECT 1 FROM workspace WHERE id=?)",new String[]{key}):
-                    sql.rawQuery("SELECT EXISTS(SELECT 1 FROM workspace WHERE id=? AND state=?)",new String[]{key,expected})){
+                    sql.rawQuery("SELECT EXISTS(SELECT 1 FROM workspace WHERE id=? AND CAST(state AS BLOB)=CAST(? AS BLOB))",new String[]{key,expected})){
                 return c.moveToFirst()&&c.getInt(0)==1;
             }
         }
         void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive){
             persist(json,expectedCurrent,expectedPrevious,archive,null);
         }
-        synchronized void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive,EmailBackups.Event event){
+        void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive,EmailBackups.Event event){
+            persist(json,expectedCurrent,expectedPrevious,archive,event,null);
+        }
+        synchronized void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive,EmailBackups.Event event,String expectedRevision){
             SQLiteDatabase sql=getWritableDatabase();sql.beginTransaction();
             try{
                 if(!rowEquals(sql,1,expectedCurrent)||(expectedPrevious!=null&&!rowEquals(sql,2,expectedPrevious)))
                     throw new IllegalStateException("Saved data changed. Reopen Forge before trying again.");
-                // Explicit restores preserve both original raw rows and timestamps before
-                // any replacement. Any archive or write failure rolls back the entire swap.
-                long now=System.currentTimeMillis();
-                if(archive){
-                    sql.execSQL("CREATE TABLE IF NOT EXISTS workspace_recovery (saved_at INTEGER NOT NULL, row_id INTEGER NOT NULL, state TEXT NOT NULL, modified INTEGER NOT NULL)");
-                    sql.execSQL("INSERT INTO workspace_recovery SELECT ?,id,state,modified FROM workspace WHERE id IN (1,2)",new Object[]{now});
-                }else if(expectedCurrent==null&&!rowEquals(sql,2,null)){
-                    throw new IllegalStateException("A previous workspace is available. Restore it before saving.");
+                if(expectedRevision!=null){
+                    try{
+                        if(!expectedRevision.equals(revision(sql,raw(sql,"workspace","id",1))))throw new IllegalStateException();
+                    }catch(Exception e){throw new IllegalStateException("Saved rows changed or could not be verified. Reopen the restore preview.");}
                 }
-                if(expectedCurrent!=null)
+                long now=System.currentTimeMillis();
+                if(archive)archive(sql,now);
+                else if(expectedCurrent==null&&(!rowEquals(sql,2,null)||evidence(sql)))
+                    throw new IllegalStateException("Recovery material exists. Restore a workspace before saving.");
+                if(!archive&&expectedCurrent!=null)
                     sql.execSQL("INSERT OR REPLACE INTO workspace(id,state,modified) SELECT 2,state,modified FROM workspace WHERE id=1");
                 ContentValues v=new ContentValues();v.put("id",1);v.put("state",json);v.put("modified",now);
                 if(sql.insertWithOnConflict("workspace",null,v,SQLiteDatabase.CONFLICT_REPLACE)!=1)
@@ -196,14 +266,27 @@ public class MainActivity extends Activity {
             try{return db.row(id).toString();}
             catch(Exception e){return "{\"available\":false,\"error\":\"The saved workspace could not be read.\"}";}
         }
-        @JavascriptInterface public String workspaceCurrent(){return workspace(1);}
-        @JavascriptInterface public String saveState(String json,String expectedCurrent){
-            return persistWorkspace(json,expectedCurrent,null,false);
+        @JavascriptInterface public String workspaceCurrent(){
+            try{return db.readWorkspace().toString();}
+            catch(Exception e){return "{\"error\":\"The saved workspace could not be read safely.\"}";}
         }
-        private String persistWorkspace(String json,String expectedCurrent,String expectedPrevious,boolean archive){
+        @JavascriptInterface public String workspaceArchives(){
+            try{return db.archives().toString();}catch(Exception e){return "null";}
+        }
+        @JavascriptInterface public void exportWorkspaceArchive(String id){
+            new Thread(()->{
+                try{byte[] bytes=db.archiveBytes(id);runOnUiThread(()->beginExport(bytes,"forge-"+id.replace(':','-')+".bin","application/octet-stream"));}
+                catch(Exception e){runOnUiThread(()->message("The archive could not be exported."));}
+            }).start();
+        }
+        @JavascriptInterface public String saveState(String json,String expectedCurrent){
+            return persistWorkspace(json,expectedCurrent,null,false,null);
+        }
+        private String persistWorkspace(String json,String expectedCurrent,String expectedPrevious,boolean archive,String revision){
             try{
                 if(!supportedState(new JSONObject(json)))return "Unsupported workspace version.";
-                db.persist(json,expectedCurrent,expectedPrevious,archive);return "ok";
+                if(archive&&revision==null)return "Reopen the restore preview.";
+                db.persist(json,expectedCurrent,expectedPrevious,archive,null,revision);return "ok";
             }catch(IllegalStateException e){return e.getMessage();}
             catch(Exception e){return "Workspace write failed. No restore was confirmed.";}
         }
@@ -274,12 +357,12 @@ public class MainActivity extends Activity {
         }
         @JavascriptInterface public void cancelTimer(String type){final String channel=RestTimerService.normalise(type);runOnUiThread(()->RestTimerService.cancel(MainActivity.this,false,channel));}
         @JavascriptInterface public String previousState(){return workspace(2);}
-        @JavascriptInterface public String restorePrevious(String expectedPrevious,String json,String expectedCurrent){
+        @JavascriptInterface public String restorePrevious(String expectedPrevious,String json,String expectedCurrent,String revision){
             if(expectedPrevious==null)return "No previous workspace was selected.";
-            return persistWorkspace(json,expectedCurrent,expectedPrevious,true);
+            return persistWorkspace(json,expectedCurrent,expectedPrevious,true,revision);
         }
-        @JavascriptInterface public String restoreBackup(String json,String expectedCurrent){
-            return persistWorkspace(json,expectedCurrent,null,true);
+        @JavascriptInterface public String restoreBackup(String json,String expectedCurrent,String revision){
+            return persistWorkspace(json,expectedCurrent,null,true,revision);
         }
         @JavascriptInterface public void testAlert(boolean sound,boolean vibrate){runOnUiThread(()->TimerSignals.cue(MainActivity.this,sound,vibrate));}
         @JavascriptInterface public String permissions(){
@@ -304,10 +387,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void setReminders(String json){
             getSharedPreferences("forge_native",MODE_PRIVATE).edit().putString("reminders",json).apply();ReminderReceiver.schedule(MainActivity.this);
         }
-        @JavascriptInterface public void exportBackup(String json,String filename){runOnUiThread(()->{
-            pendingExport=json;Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json").putExtra(Intent.EXTRA_TITLE,filename);
-            try{startActivityForResult(i,EXPORT);}catch(Exception e){message("No Android document picker available.");}
-        });}
+        @JavascriptInterface public void exportBackup(String json,String filename){runOnUiThread(()->beginExport(json.getBytes(StandardCharsets.UTF_8),filename,"application/json"));}
         @JavascriptInterface public void importBackup(){runOnUiThread(()->{
             Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"application/json","text/plain","application/octet-stream"});
             try{startActivityForResult(i,IMPORT);}catch(Exception e){message("No Android document picker available.");}
@@ -317,18 +397,24 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(request,permissions,grantResults);
         if(request==NOTIFICATIONS){if(grantResults.length==0||grantResults[0]!=PackageManager.PERMISSION_GRANTED)message("Notifications are off. Countdown sound and vibration still work; reminders need notification permission.");callback("onNativePermissions","");}
     }
+    private void beginExport(byte[] bytes,String filename,String type){
+        if(pendingExport!=null){message("Finish the current export first.");return;}
+        pendingExport=bytes;
+        Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_TITLE,filename);
+        try{startActivityForResult(i,EXPORT);}catch(Exception e){pendingExport=null;message("No file picker is available.");}
+    }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(result!=RESULT_OK||data==null||data.getData()==null){if(request==EXPORT)pendingExport=null;return;}
         final Uri uri=data.getData();
         if(request==EXPORT){
-            final String json=pendingExport;pendingExport=null;if(json==null){message("Please export again; the pending file was cleared.");return;}
-            files.execute(()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){if(out==null)throw new Exception("Cannot open file");out.write(json.getBytes(StandardCharsets.UTF_8));out.flush();message("JSON backup saved.");}catch(Exception e){message("Backup failed: "+e.getMessage());}});
+            final byte[] bytes=pendingExport;pendingExport=null;if(bytes==null){message("Please export again; the pending file was cleared.");return;}
+            files.execute(()->{try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){if(out==null)throw new Exception("Cannot open file");out.write(bytes);out.flush();message("Backup saved.");}catch(Exception e){message("Backup failed: "+e.getMessage());}});
         }else if(request==IMPORT){
             files.execute(()->{try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 if(in==null)throw new Exception("Cannot open file");byte[] buffer=new byte[8192];int read,total=0;
                 while((read=in.read(buffer))!=-1){total+=read;if(total>64*1024*1024)throw new Exception("Backup exceeds the 64 MB safety limit");out.write(buffer,0,read);}
-                callback("onNativeImport",new String(out.toByteArray(),StandardCharsets.UTF_8));
+                callback("onNativeImport",StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString());
             }catch(Exception e){message("Restore failed: "+e.getMessage());}});
         }
     }

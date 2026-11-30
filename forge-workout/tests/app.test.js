@@ -15,7 +15,7 @@ function nativeBridge(overrides={}){
   const calls=[];
   let saved=null;
   const bridge={
-    workspaceCurrent:()=>JSON.stringify({available:saved!==null,state:saved}),
+    workspaceCurrent:()=>JSON.stringify({available:saved!==null,state:saved,recovery:!!bridge.__previous?.available,revision:JSON.stringify([saved,bridge.__previous])}),
     saveState:json=>{saved=json;calls.push(['save']);return 'ok';},
     keepScreenAwake:awake=>calls.push(['awake',!!awake]),
     setReminders:()=>calls.push(['reminders']),
@@ -391,7 +391,9 @@ test('the previous workspace can be inspected and restored, keeping the current 
     assert.equal(A.s().settings.rest,222,'the previous workspace is restored');
     assert.equal(w.localStorage.getItem('forge.workout.v1.previous.includes')===null,true);
     const previous=JSON.parse(w.localStorage.getItem('forge.workout.v1.previous'));
-    assert.equal(previous.settings.rest,333,'the workspace in use is preserved as the new recovery copy');
+    assert.equal(previous.settings.rest,222,'the previous row remains intact');
+    const archive=JSON.parse(A.Store.browserArchive(A.Store.archives()[0].id));
+    assert.equal(JSON.parse(archive.current).settings.rest,333);
     const current=JSON.parse(w.localStorage.getItem('forge.workout.v1'));
     assert.equal(current.settings.rest,222);
   }finally{shut(app);}
@@ -434,7 +436,7 @@ const CURRENT='forge.workout.v1',PREVIOUS=CURRENT+'.previous';
 const seed=()=>require('../www/seed.js').createState();
 
 test('corrupt, empty and unsupported workspaces stay locked through lifecycle and save attempts',()=>{
-  for(const [raw,code] of [['{"version":', 'invalid_json'], ['', 'invalid_json'], ['{"version":999}','unsupported_version']]){
+  for(const [raw,code] of [['{"version":', 'invalid_json'], ['', 'empty_workspace'], ['{"version":999}','unsupported_version']]){
     const old='previous raw data';
     const app=boot({storage:raw,previous:old,configure:w=>Object.defineProperty(w.document,'visibilityState',{get:()=>'hidden'})});
     const {w,A}=app;
@@ -534,17 +536,17 @@ test('previous restore persists the evaluated migrated copy and keeps both origi
     const stored=JSON.parse(w.localStorage.getItem(CURRENT));
     assert.equal(stored.version,2);
     assert.deepEqual(stored.targets['bench-press'],legacy.targets['bench-press']);
-    assert.equal(w.localStorage.getItem(PREVIOUS),broken);
+    assert.equal(w.localStorage.getItem(PREVIOUS),raw);
     const safety=Object.keys(w.localStorage).find(k=>k.startsWith(CURRENT+'.safety.'));
     assert.equal(JSON.parse(w.localStorage.getItem(safety)).previous,raw);
     assert.equal(JSON.parse(w.localStorage.getItem(safety)).current,broken);
-    A.Store.save();assert.equal(w.localStorage.getItem(PREVIOUS),broken);
+    A.Store.save();assert.equal(w.localStorage.getItem(PREVIOUS),raw);
   }finally{shut(app);}
 });
 
 test('a stale or failed native restore does not report success or change the in-memory workspace',()=>{
   const broken='{"broken":', previous=JSON.stringify(seed());
-  const bridge=nativeBridge({workspaceCurrent:()=>JSON.stringify({available:true,state:broken}),
+  const bridge=nativeBridge({workspaceCurrent:()=>JSON.stringify({available:true,state:broken,recovery:true,revision:"fixture-revision"}),
     previousState:()=>JSON.stringify({available:true,state:previous}),
     restorePrevious:(expected,migrated,current)=>{
       assert.equal(expected,previous);assert.equal(current,broken);assert.equal(JSON.parse(migrated).version,2);
@@ -655,5 +657,32 @@ test('a complete workout with a timed hold, logging, rest and COMMIT stays consi
     assert(awakeCalls.length===0);
     A.navigate('progress');A.navigate('history');A.navigate('library');A.navigate('settings');
     assert.match(w.document.getElementById('app').innerHTML,/Previous workspace/);
+  }finally{shut(app);}
+});
+
+
+test('archive-only and malformed native envelopes never seed',()=>{
+  for(const [response,code] of [[{},'storage_read'],[{available:false},'storage_read'],[{available:true,state:null,recovery:false,revision:'r'},'storage_read'],[{available:false,recovery:true,revision:'r'},'missing_current']]){
+    const n=nativeBridge({workspaceCurrent:()=>JSON.stringify(response)});
+    const app=boot({native:n.bridge});
+    try{assert.equal(app.A.Store.errorCode,code);assert.equal(n.saved,null);}finally{shut(app);}
+  }
+  const app=boot({configure:w=>w.localStorage.setItem(CURRENT+'.safety.fixture','{}')});
+  try{assert.equal(app.A.Store.errorCode,'missing_current');assert.equal(app.A.Store.archives().length,1);}finally{shut(app);}
+});
+
+test('stale recovery preview and archive quota failure preserve both rows and live workspace',()=>{
+  const app=boot();const {A,w}=app;
+  try{
+    A.s().settings.rest=194;A.save();
+    const current=w.localStorage.getItem(CURRENT),previous=w.localStorage.getItem(PREVIOUS);
+    const preview=A.Store.captureRestore();w.localStorage.setItem(PREVIOUS+'.modified','42');
+    assert.throws(()=>A.Store.restore(previous,'previous',preview),/changed/);
+    assert.equal(A.s().settings.rest,194);
+    const nativeSet=w.Storage.prototype.setItem;
+    w.Storage.prototype.setItem=function(k,v){if(k.startsWith(CURRENT+'.safety.'))throw new Error('quota');return nativeSet.call(this,k,v);};
+    assert.throws(()=>A.Store.restore(previous,'previous'),/quota/);
+    assert.equal(w.localStorage.getItem(CURRENT),current);assert.equal(w.localStorage.getItem(PREVIOUS),previous);
+    assert.equal(A.s().settings.rest,194);
   }finally{shut(app);}
 });

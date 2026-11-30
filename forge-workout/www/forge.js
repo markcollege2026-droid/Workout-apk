@@ -1059,13 +1059,38 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   const fail = (code, message) => {
     throw Object.assign(new Error(message), { code });
   };
+  const PREFIX = CURRENT + ".safety.";
+  const browserKeys = () => Object.keys(localStorage).filter((k) => k.startsWith(PREFIX));
   const current = () => {
-    if (!native) return localStorage.getItem(CURRENT);
+    if (!native) {
+      const text = localStorage.getItem(CURRENT), previous = localStorage.getItem(PREVIOUS), modified = localStorage.getItem(PREVIOUS + ".modified");
+      return { text, recovery: previous !== null || modified !== null || browserKeys().length > 0, revision: JSON.stringify([text, previous, modified]) };
+    }
     const row = JSON.parse(root.Native.workspaceCurrent());
-    if (row.error) fail("storage_read", "The database could not be read.");
-    return row.available ? row.state : null;
+    if (!row || row.error || typeof row.available !== "boolean" || typeof row.recovery !== "boolean" || typeof row.revision !== "string" || !row.revision || (row.available ? typeof row.state !== "string" : row.state != null)) fail("storage_read", "The database could not be read safely.");
+    return { text: row.available ? row.state : null, recovery: row.recovery, revision: row.revision };
+  };
+  store.captureRestore = () => {
+    const info = current();
+    if (info.text !== original) fail("workspace_changed", "Saved data changed. Reload Forge before restoring.");
+    return { rows: info.revision, live: JSON.stringify(store.state) };
+  };
+  store.archives = () => {
+    if (native) {
+      const entries = JSON.parse(root.Native.workspaceArchives());
+      if (!Array.isArray(entries)) fail("storage_read", "Safety archives could not be read.");
+      return entries;
+    }
+    return browserKeys().reverse().map((id) => ({ id, operation: "Browser safety copy", row: null }));
+  };
+  store.browserArchive = (id) => {
+    if (native || typeof id !== "string" || !id.startsWith(PREFIX)) fail("storage_read", "Unknown safety archive.");
+    const text = localStorage.getItem(id);
+    if (text === null) fail("storage_read", "Safety archive not found.");
+    return text;
   };
   store.decode = (text) => {
+    if (text === "") fail("empty_workspace", "The saved workspace is present but empty.");
     let parsed;
     try {
       parsed = JSON.parse(text);
@@ -1099,7 +1124,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     try {
       if (native) {
         const info = JSON.parse(root.Native.previousState());
-        return { available: !!info.available, modified: Number(info.modified) || null, text: info.state, error: info.error || null };
+        if (!info || info.error || typeof info.available !== "boolean" || (info.available ? typeof info.state !== "string" : info.state != null))
+          fail("storage_read", "The previous workspace could not be read.");
+        return { available: info.available, modified: Number(info.modified) || null, text: info.state, error: null };
       }
       const text = localStorage.getItem(PREVIOUS);
       return { available: text !== null, modified: Number(localStorage.getItem(PREVIOUS + ".modified")) || null, text, error: null };
@@ -1108,20 +1135,19 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   };
   store.readRaw = (which) => {
-    if (which === "current") return current();
+    if (which === "current") return current().text;
     const info = store.previous();
     if (info.error) fail("storage_read", info.error);
     return info.available ? info.text : null;
   };
   try {
-    original = current();
+    const info = current();
+    original = info.text;
     if (original !== null) {
       store.state = store.decode(original);
       baseline = JSON.stringify(store.state);
     } else {
-      const previous = store.previous();
-      if (previous.error) fail("storage_read", "Forge could not check for a previous workspace.");
-      if (previous.available) fail("missing_current", "The current workspace is missing, but a previous copy exists.");
+      if (info.recovery) fail("missing_current", "The current workspace is missing, but a previous copy or safety archive exists.");
       store.state = root.ForgeSeed.createState();
       store.isNew = true;
     }
@@ -1130,12 +1156,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     store.error = e.code ? e.message : "Saved data could not be read.";
     store.errorCode = e.code || "storage_read";
   }
-  const rotateBrowser = (old, next, archive) => {
+  const rotateBrowser = (old, next) => {
     const previous = localStorage.getItem(PREVIOUS), modified = localStorage.getItem(PREVIOUS + ".modified");
-    if (archive) {
-      const safety = JSON.stringify({ current: old, previous, previousModified: modified });
-      localStorage.setItem(CURRENT + ".safety." + E.uid(), safety);
-    }
     try {
       if (old !== null) {
         localStorage.setItem(PREVIOUS, old);
@@ -1153,7 +1175,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   const checked = (result) => {
     if (result !== "ok") throw new Error(result || "The workspace was not persisted.");
   };
-  store.save = function(candidate = store.state, sessionId = null) {
+  const persist = function(candidate, sessionId) {
     if (store.error || !store.state) fail("workspace_locked", "Saved data is locked for recovery.");
     if (JSON.stringify(candidate) === baseline) return false;
     E.validate(candidate);
@@ -1164,8 +1186,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         checked(root.Native.commitWorkout(raw, original, sessionId, snapshot));
       } else checked(root.Native.saveState(raw, original));
     } else {
-      if (current() !== original) fail("workspace_changed", "The saved workspace changed. Reload Forge before editing.");
-      rotateBrowser(original, raw, false);
+      const info = current();
+      if (info.text !== original || original === null && info.recovery) fail("workspace_changed", "The saved workspace changed or recovery material exists. Reload Forge before editing.");
+      rotateBrowser(original, raw);
     }
     store.isNew = false;
     original = raw;
@@ -1173,17 +1196,38 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     baseline = raw;
     return true;
   };
-  store.restore = function(text, which) {
+  store.save = function(candidate = store.state, sessionId = null) {
+    try {
+      return persist(candidate, sessionId);
+    } catch (e) {
+      if (candidate === store.state && baseline !== null) store.state = JSON.parse(baseline);
+      else if (store.isNew) {
+        store.state = null;
+        store.errorCode = "storage_read";
+        store.error = "Forge could not confirm the first workspace write. Reload before trying again.";
+      }
+      throw e;
+    }
+  };
+  store.restore = function(text, which, preview = store.captureRestore()) {
     const next = store.decode(text);
-    next.updatedAt = Date.now();
+    if (which !== "targets") next.updatedAt = Date.now();
     const raw = JSON.stringify(next);
     if (store.errorCode === "storage_read") fail("storage_read", "Storage must be readable before it can be replaced safely.");
+    const info = current();
+    if (info.text !== original || info.revision !== preview.rows || JSON.stringify(store.state) !== preview.live)
+      fail("workspace_changed", "Saved data changed. Reopen the restore preview.");
     if (native) {
-      checked(which === "previous" ? root.Native.restorePrevious(text, raw, original) : root.Native.restoreBackup(raw, original));
+      checked(which === "previous" ? root.Native.restorePrevious(text, raw, original, preview.rows) : root.Native.restoreBackup(raw, original, preview.rows));
     } else {
-      const old = current();
-      if (old !== original || which === "previous" && store.readRaw("previous") !== text) fail("workspace_changed", "Saved data changed. Reopen the recovery dialog.");
-      rotateBrowser(old, raw, true);
+      if (which === "previous" && store.readRaw("previous") !== text) fail("workspace_changed", "Saved data changed. Reopen the recovery dialog.");
+      const safety = JSON.stringify({ savedAt: Date.now(), current: original, previous: localStorage.getItem(PREVIOUS), previousModified: localStorage.getItem(PREVIOUS + ".modified") });
+      const key = PREFIX + E.uid();
+      if (localStorage.getItem(key) !== null) fail("storage_write", "Safety archive ID collision.");
+      localStorage.setItem(key, safety);
+      if (localStorage.getItem(key) !== safety || current().revision !== preview.rows) fail("storage_write", "Safety copy or workspace verification failed. Nothing was replaced.");
+      localStorage.setItem(CURRENT, raw);
+      if (localStorage.getItem(CURRENT) !== raw) fail("workspace_changed", "The workspace changed during restore. Reload Forge and check the safety archive.");
     }
     store.isNew = false;
     store.state = next;
@@ -1301,13 +1345,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   };
   A.save = () => {
     var _a2;
-    try {
-      Store.save();
-      (_a2 = A.screenAwake) == null ? void 0 : _a2.call(A);
-    } catch (e) {
-      A.toast("Could not save: " + e.message + ". Export a backup now.", 9e3);
-      console.error(e);
-    }
+    Store.save();
+    (_a2 = A.screenAwake) == null ? void 0 : _a2.call(A);
   };
   A.targetFlags = (t) => {
     if (!t) return "";
@@ -1337,7 +1376,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     const s = A.s();
     const route = A.ui.route;
     if (Store.error) {
-      document.getElementById("app").innerHTML = '<main class="content"><section class="card"><h1>Saved workspace needs attention</h1><p class="notice" role="alert">'.concat(A.escape(Store.error), '</p><p>Training is locked to protect your saved data. Forge has not created a new workspace. Save the raw files before trying a restore.</p><div class="flex gap-sm" style="flex-wrap:wrap"><button class="btn primary" data-action="recover-previous">Inspect previous workspace</button><button class="btn ghost" data-action="raw-workspace" data-row="current">Export raw current</button><button class="btn ghost" data-action="raw-workspace" data-row="previous">Export raw previous</button><button class="btn ghost" data-action="import">Import a known-good backup</button></div></section></main>');
+      document.getElementById("app").innerHTML = '<main class="content"><section class="card"><h1>Saved workspace needs attention</h1><p class="notice" role="alert">'.concat(A.escape(Store.error), '</p><p>Training is locked to protect your saved data. Forge has not created a new workspace. Save the raw files before trying a restore.</p><div class="flex gap-sm" style="flex-wrap:wrap"><button class="btn primary" data-action="recover-previous">Inspect previous workspace</button><button class="btn ghost" data-action="workspace-archives">Safety archives</button><button class="btn ghost" data-action="raw-workspace" data-row="current">Export raw current</button><button class="btn ghost" data-action="raw-workspace" data-row="previous">Export raw previous</button><button class="btn ghost" data-action="import">Import a known-good backup</button></div></section></main>');
       return;
     }
     const nav = navs.map(([id, ico, label]) => '<button class="nav-item '.concat(route === id ? "active" : "", '" data-action="nav" data-route="').concat(id, '">').concat(A.icon(ico), "<span>").concat(label, "</span>").concat(id === "session" && s.session ? '<span class="nav-dot"></span>' : "", "</button>")).join("");
@@ -1472,7 +1511,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   A.pages.settings = () => {
     const s = A.s(), cfg = s.settings, permissions = A.Store.permissions();
     const num = (id, label, desc, min, max) => '<div class="setting-row"><div><strong>'.concat(label, "</strong><small>").concat(desc, '</small></div><input type="number" id="setting-').concat(id, '" value="').concat(cfg[id], '" min="').concat(min, '" max="').concat(max, '" inputmode="numeric" aria-label="').concat(label, '"></div>');
-    return header("Set it up your way.", "Built for your equipment, your schedule, and your next rep.", "", "THE DETAILS THAT MATTER") + '<div class="settings-grid"><div class="stack"><section class="card"><div class="card-title">'.concat(I("timer"), '<h3>Rest & transitions</h3></div><p class="card-desc">Heavy 6–10-rep lifts default to 150 seconds. Each exercise can override this global default.</p>').concat(num("rest", "Default rest", "Seconds · used without an exercise override", 0, 1800)).concat(num("transition", "Superset transition", "Seconds between exercises A and B", 0, 120)).concat(num("warmupRest", "Warm-up rest", "Seconds after each ramp set", 0, 300), '<div class="setting-save"><button class="btn secondary sm" data-action="save-timers">Save timer defaults ').concat(I("check", "sm"), "</button></div>").concat(A.switch("sound", "Completion sound", "A short two-tone cue when your timer ends.")).concat(A.switch("vibrate", "Completion vibration", "Feel the cue without watching the screen.")).concat(A.switch("keepAwake", "Keep screen awake", "On while a session is active and Forge is open."), '<button class="link-btn" data-action="test-alert">').concat(I("bell", "sm"), 'Test completion alert</button></section><section class="card"><div class="card-title">').concat(I("layers"), '<h3>Training preferences</h3></div><p class="card-desc">Small details that keep the session moving.</p>').concat(A.switch("warmups", "Warm-up ramps", "3 loadable ramp sets before the five main compounds.")).concat(A.switch("triples", "Allow triple sets", "Only if every pair in the triple is compatible.")).concat(A.switch("effort", "Optional effort rating", "Log 0, 1, 2, or 3+ reps left after a working set.")).concat(num("safeJump", "Safe-jump cap", "Maximum suggested increase in percent", 1, 100)).concat(num("stallSessions", "Stall window", "Complete sessions with no improvement", 2, 20), '<div class="setting-save"><button class="btn secondary sm" data-action="save-progression">Save progression preferences</button></div></section><section class="card"><div class="card-title">').concat(I("swap"), '<h3>Pairing rules</h3></div><p class="card-desc">Forge follows your table, not guesses about muscles. Substitutes inherit their source exercise’s group. Deadlift, Squats, and Farmer Carries remain solo.</p><button class="btn ghost full" data-action="pairing">').concat(I("layers", "sm"), 'Edit allowed pairings</button></section></div><div class="stack"><section class="card"><div class="card-title">').concat(I("workout"), '<h3>Your loadable weights</h3></div><p class="card-desc">Every target rounds to weights you actually have. Dumbbell weights are per hand; barbell plates are entered as pairs.</p><div class="summary-values"><div class="summary-line"><span>Bar weight</span><strong>').concat(A.kg(cfg.barWeight), ' kg</strong></div><div class="summary-line"><span>Plate denominations</span><strong>').concat(cfg.plates.length, '</strong></div><div class="summary-line"><span>Dumbbell options</span><strong>').concat(cfg.dumbbells.length, '</strong></div><div class="summary-line"><span>Cable stack options</span><strong>').concat(cfg.cables.length, '</strong></div></div><button class="btn ghost full" data-action="equipment">').concat(I("edit", "sm"), 'Configure equipment</button></section><section class="card"><div class="card-title">').concat(I("bell"), '<h3>Training reminders</h3></div><p class="card-desc">Optional local notifications. No messages, no server. ').concat(A.Store.native ? "" : "Android APK required for reliable reminders.", '</p><div class="reminder-days">').concat([1, 2, 3, 4, 5, 6, 0].map((d, i) => '<button class="reminder-day '.concat(cfg.reminders.days.includes(d) ? "selected" : "", '" data-action="reminder-day" data-day="').concat(d, '" aria-label="').concat(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i], '">').concat(["M", "T", "W", "T", "F", "S", "S"][i], "</button>")).join(""), '</div><label class="field-label" for="reminder-time">Local time</label><input type="time" id="reminder-time" value="').concat(cfg.reminders.time, '"><p class="form-hint">').concat(cfg.reminders.days.length ? cfg.reminders.days.length + " day(s) selected." : "Off. Select a day to enable.", '</p></section><section class="card"><div class="card-title">').concat(I("shield"), '<h3>Background readiness</h3></div><p class="card-desc">').concat(A.Store.native ? "A native foreground timer and wake lock keep countdowns running with the screen off. An exact alarm is a process-kill fallback." : "This browser is an interactive preview. Install the APK for native screen-off timers, sound, vibration, and scheduled reminders.", '</p><div class="setting-row"><div><strong>Notifications</strong><small>').concat(permissions.notifications ? "Allowed" : "Allow for timer status and reminders", '</small></div><button class="btn ghost sm" data-action="notification-permission">').concat(permissions.notifications ? "Review" : "Allow", '</button></div><div class="setting-row"><div><strong>Exact alarm fallback</strong><small>').concat(permissions.exact ? "Allowed" : "Recommended for timer recovery if Android kills the app", '</small></div><button class="btn ghost sm" data-action="alarm-permission">').concat(permissions.exact ? "Review" : "Allow", '</button></div><p class="form-hint">Android “Force stop” disables timers and reminders. Some manufacturers require unrestricted battery use; test one timer with the screen off.</p></section><section class="card"><div class="card-title">').concat(I("download"), '<h3>Backup & restore</h3></div><p class="card-desc">Your entire workspace in one JSON file: exercises, settings, targets, every set, and your active session. Keep a copy somewhere safe.</p><div class="backup-buttons"><button class="btn secondary" data-action="export">').concat(I("download", "sm"), 'Export JSON</button><button class="btn ghost" data-action="import">').concat(I("upload", "sm"), 'Restore JSON</button></div><hr class="card-rule"><div class="between"><div class="grow"><strong>Previous workspace</strong><small>The state saved just before your latest save, kept on this device only.</small></div><button class="btn ghost sm" data-action="recover-previous">').concat(I("undo", "sm"), 'Inspect</button></div></section><section class="card"><div class="card-title">').concat(I("info"), '<h3>Forge 1.0</h3></div><p class="card-desc">Personal-use training. No Forge account, ads, or analytics. Android stores data in private SQLite. Network access is used only for email backups you configure.</p><button class="link-btn" data-action="help">How progression works ').concat(I("arrow", "sm"), "</button></section></div></div>");
+    return header("Set it up your way.", "Built for your equipment, your schedule, and your next rep.", "", "THE DETAILS THAT MATTER") + '<div class="settings-grid"><div class="stack"><section class="card"><div class="card-title">'.concat(I("timer"), '<h3>Rest & transitions</h3></div><p class="card-desc">Heavy 6–10-rep lifts default to 150 seconds. Each exercise can override this global default.</p>').concat(num("rest", "Default rest", "Seconds · used without an exercise override", 0, 1800)).concat(num("transition", "Superset transition", "Seconds between exercises A and B", 0, 120)).concat(num("warmupRest", "Warm-up rest", "Seconds after each ramp set", 0, 300), '<div class="setting-save"><button class="btn secondary sm" data-action="save-timers">Save timer defaults ').concat(I("check", "sm"), "</button></div>").concat(A.switch("sound", "Completion sound", "A short two-tone cue when your timer ends.")).concat(A.switch("vibrate", "Completion vibration", "Feel the cue without watching the screen.")).concat(A.switch("keepAwake", "Keep screen awake", "On while a session is active and Forge is open."), '<button class="link-btn" data-action="test-alert">').concat(I("bell", "sm"), 'Test completion alert</button></section><section class="card"><div class="card-title">').concat(I("layers"), '<h3>Training preferences</h3></div><p class="card-desc">Small details that keep the session moving.</p>').concat(A.switch("warmups", "Warm-up ramps", "3 loadable ramp sets before the five main compounds.")).concat(A.switch("triples", "Allow triple sets", "Only if every pair in the triple is compatible.")).concat(A.switch("effort", "Optional effort rating", "Log 0, 1, 2, or 3+ reps left after a working set.")).concat(num("safeJump", "Safe-jump cap", "Maximum suggested increase in percent", 1, 100)).concat(num("stallSessions", "Stall window", "Complete sessions with no improvement", 2, 20), '<div class="setting-save"><button class="btn secondary sm" data-action="save-progression">Save progression preferences</button></div></section><section class="card"><div class="card-title">').concat(I("swap"), '<h3>Pairing rules</h3></div><p class="card-desc">Forge follows your table, not guesses about muscles. Substitutes inherit their source exercise’s group. Deadlift, Squats, and Farmer Carries remain solo.</p><button class="btn ghost full" data-action="pairing">').concat(I("layers", "sm"), 'Edit allowed pairings</button></section></div><div class="stack"><section class="card"><div class="card-title">').concat(I("workout"), '<h3>Your loadable weights</h3></div><p class="card-desc">Every target rounds to weights you actually have. Dumbbell weights are per hand; barbell plates are entered as pairs.</p><div class="summary-values"><div class="summary-line"><span>Bar weight</span><strong>').concat(A.kg(cfg.barWeight), ' kg</strong></div><div class="summary-line"><span>Plate denominations</span><strong>').concat(cfg.plates.length, '</strong></div><div class="summary-line"><span>Dumbbell options</span><strong>').concat(cfg.dumbbells.length, '</strong></div><div class="summary-line"><span>Cable stack options</span><strong>').concat(cfg.cables.length, '</strong></div></div><button class="btn ghost full" data-action="equipment">').concat(I("edit", "sm"), 'Configure equipment</button></section><section class="card"><div class="card-title">').concat(I("bell"), '<h3>Training reminders</h3></div><p class="card-desc">Optional local notifications. No messages, no server. ').concat(A.Store.native ? "" : "Android APK required for reliable reminders.", '</p><div class="reminder-days">').concat([1, 2, 3, 4, 5, 6, 0].map((d, i) => '<button class="reminder-day '.concat(cfg.reminders.days.includes(d) ? "selected" : "", '" data-action="reminder-day" data-day="').concat(d, '" aria-label="').concat(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i], '">').concat(["M", "T", "W", "T", "F", "S", "S"][i], "</button>")).join(""), '</div><label class="field-label" for="reminder-time">Local time</label><input type="time" id="reminder-time" value="').concat(cfg.reminders.time, '"><p class="form-hint">').concat(cfg.reminders.days.length ? cfg.reminders.days.length + " day(s) selected." : "Off. Select a day to enable.", '</p></section><section class="card"><div class="card-title">').concat(I("shield"), '<h3>Background readiness</h3></div><p class="card-desc">').concat(A.Store.native ? "A native foreground timer and wake lock keep countdowns running with the screen off. An exact alarm is a process-kill fallback." : "This browser is an interactive preview. Install the APK for native screen-off timers, sound, vibration, and scheduled reminders.", '</p><div class="setting-row"><div><strong>Notifications</strong><small>').concat(permissions.notifications ? "Allowed" : "Allow for timer status and reminders", '</small></div><button class="btn ghost sm" data-action="notification-permission">').concat(permissions.notifications ? "Review" : "Allow", '</button></div><div class="setting-row"><div><strong>Exact alarm fallback</strong><small>').concat(permissions.exact ? "Allowed" : "Recommended for timer recovery if Android kills the app", '</small></div><button class="btn ghost sm" data-action="alarm-permission">').concat(permissions.exact ? "Review" : "Allow", '</button></div><p class="form-hint">Android “Force stop” disables timers and reminders. Some manufacturers require unrestricted battery use; test one timer with the screen off.</p></section><section class="card"><div class="card-title">').concat(I("download"), '<h3>Backup & restore</h3></div><p class="card-desc">Your entire workspace in one JSON file: exercises, settings, targets, every set, and your active session. Keep a copy somewhere safe.</p><div class="backup-buttons"><button class="btn secondary" data-action="export">').concat(I("download", "sm"), 'Export JSON</button><button class="btn ghost" data-action="import">').concat(I("upload", "sm"), 'Restore JSON</button></div><button class="btn ghost sm" data-action="workspace-archives">Safety archives</button><hr class="card-rule"><div class="between"><div class="grow"><strong>Previous workspace</strong><small>The state saved just before your latest save, kept on this device only.</small></div><button class="btn ghost sm" data-action="recover-previous">').concat(I("undo", "sm"), 'Inspect</button></div></section><section class="card"><div class="card-title">').concat(I("info"), '<h3>Forge 1.0</h3></div><p class="card-desc">Personal-use training. No Forge account, ads, or analytics. Android stores data in private SQLite. Network access is used only for email backups you configure.</p><button class="link-btn" data-action="help">How progression works ').concat(I("arrow", "sm"), "</button></section></div></div>");
   };
 })(window);
 (function(root) {
@@ -1539,6 +1578,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       '<button class="btn ghost" data-action="email-refresh">Refresh status</button><button class="btn ghost" data-action="email-retry">Retry</button><button class="btn ghost" data-action="email-test">Test Email</button><button class="btn ghost" data-action="email-send">Send Backup Now</button><button class="btn primary" data-action="email-save">Save settings</button>'
     );
   };
+  A.openArchives = () => {
+    const rows = A.Store.archives();
+    A.dialog("workspace-archives", "Workspace safety archives", rows.length ? '<p class="intro">Export originals to a safe location. Forge keeps these copies separate from normal save rotation.</p>'.concat(rows.map((r) => '<div class="setting-row"><span>'.concat(h(r.savedAt ? new Date(r.savedAt).toLocaleString() : "Browser copy"), " ").concat(r.row ? " · row " + h(r.row) : "", "<br><small>").concat(h(r.operation), '</small></span><button class="btn ghost sm" data-action="export-workspace-archive" data-id="').concat(h(r.id), '">Export</button></div>')).join("")) : "<p>No safety archives are stored.</p>", '<button class="btn primary" data-action="close-modal">Close</button>');
+  };
   A.openRecovery = () => {
     const info = A.Store.previous();
     if (!info.available) {
@@ -1557,7 +1600,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       return;
     }
     const manual = Object.values(parsed.targets || {}).filter((t) => t && t.manual === true).length;
-    A.dialog("recovery", "Restore the previous workspace?", '<div class="notice info" style="margin-bottom:16px">'.concat(I("clock", "sm"), " Saved ").concat(h(when), " · ").concat(h(parsed.updatedAt ? A.date(parsed.updatedAt) : "unknown date"), '</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>').concat(parsed.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(parsed.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(parsed.bodyweights.length, '</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>').concat(manual, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(parsed.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing and stays on this device. Forge preserves both original rows before replacing the current workspace.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace '.concat(I("undo", "sm"), "</button>"), { text: info.text }, true);
+    A.dialog("recovery", "Restore the previous workspace?", '<div class="notice info" style="margin-bottom:16px">'.concat(I("clock", "sm"), " Saved ").concat(h(when), " · ").concat(h(parsed.updatedAt ? A.date(parsed.updatedAt) : "unknown date"), '</div><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>').concat(parsed.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(parsed.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(parsed.bodyweights.length, '</strong></div><div class="summary-line"><span>Manual target overrides</span><strong>').concat(manual, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(parsed.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing and stays on this device. Forge preserves both original rows before replacing the current workspace.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="recover-confirm">Restore previous workspace '.concat(I("undo", "sm"), "</button>"), { text: info.text, preview: A.Store.captureRestore() }, true);
   };
   A.openExercise = (id = null) => {
     var _a;
@@ -1612,6 +1655,14 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   var _a;
   const A = root.ForgeApp, E = A.E, h = A.escape, I = A.icon;
   const $ = (id) => document.getElementById(id);
+  const background = (fn) => (...args) => {
+    try {
+      return fn(...args);
+    } catch (e) {
+      A.render();
+      A.toast("Could not save: " + e.message, 7e3);
+    }
+  };
   const n = (id, min, max, integer = false) => {
     const el = $(id);
     if (!el || el.value.trim() === "") throw new Error("Please fill in " + ((el == null ? void 0 : el.getAttribute("aria-label")) || id.replaceAll("-", " ")) + ".");
@@ -1817,7 +1868,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         return;
       }
       const imported = A.Store.decode(text);
-      A.dialog("restore", "Restore this workspace?", '<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>'.concat(imported.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(imported.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(imported.bodyweights.length, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(imported.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data '.concat(I("upload", "sm"), "</button>"), { text });
+      A.dialog("restore", "Restore this workspace?", '<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>'.concat(imported.exercises.length, '</strong></div><div class="summary-line"><span>Saved sessions</span><strong>').concat(imported.sessions.length, '</strong></div><div class="summary-line"><span>Body weight entries</span><strong>').concat(imported.bodyweights.length, '</strong></div><div class="summary-line"><span>Active workout</span><strong>').concat(imported.session ? "Yes · will resume" : "No", '</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>'), '<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data '.concat(I("upload", "sm"), "</button>"), { text, preview: A.Store.captureRestore() });
     } catch (e) {
       A.toast("Restore rejected: " + e.message, 7e3);
     }
@@ -1844,10 +1895,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     return true;
   };
-  const restore = (text, which) => {
+  const restore = (text, which, preview) => {
     let restored;
     try {
-      restored = A.Store.restore(text, which);
+      restored = A.Store.restore(text, which, preview);
     } catch (e) {
       A.toast("Recovery failed: " + e.message, 9e3);
       return;
@@ -1916,8 +1967,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.save();
       A.navigate(d.route);
     },
+    "workspace-archives": () => A.openArchives(),
+    "export-workspace-archive": (d) => {
+      if (A.Store.native) root.Native.exportWorkspaceArchive(d.id);
+      else exportText(A.Store.browserArchive(d.id), "forge-safety-" + E.localDate() + ".json");
+    },
     "recover-previous": () => A.openRecovery(),
-    "recover-confirm": () => restore(A.ui.modal.data.text, "previous"),
+    "recover-confirm": () => restore(A.ui.modal.data.text, "previous", A.ui.modal.data.preview),
     "raw-workspace": (d) => {
       const text = A.Store.readRaw(d.row);
       if (text === null) {
@@ -2557,7 +2613,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       if (A.Store.native) root.Native.importBackup();
       else $("backup-file").click();
     },
-    "restore-confirm": () => restore(A.ui.modal.data.text, "backup")
+    "restore-confirm": () => restore(A.ui.modal.data.text, "backup", A.ui.modal.data.preview)
   };
   A.actions = actions;
   document.addEventListener("click", (event) => {
@@ -2566,7 +2622,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     const key = target.dataset.action, action = actions[key];
     if (!action) return;
     event.preventDefault();
-    if (A.Store.error && !["import", "recover-previous", "recover-confirm", "restore-confirm", "close-modal", "raw-workspace"].includes(key)) return;
+    if (A.Store.error && !["import", "recover-previous", "recover-confirm", "restore-confirm", "close-modal", "raw-workspace", "workspace-archives", "export-workspace-archive"].includes(key)) return;
     try {
       action(target.dataset, event, target);
     } catch (e) {
@@ -2632,7 +2688,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.toast(e.message, 6e3);
     }
   });
-  document.addEventListener("input", (event) => {
+  document.addEventListener("input", background((event) => {
     var _a2, _b, _c;
     if (A.Store.error) return;
     const el = event.target;
@@ -2651,7 +2707,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.s().session.note = el.value.slice(0, 5e3);
       A.save();
     }
-  });
+  }));
   document.addEventListener("keydown", (event) => {
     if (!A.ui.modal) return;
     if (event.key === "Escape") {
@@ -2694,7 +2750,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     A.toast((result.early ? "Hold ended after " : "Hold complete: ") + result.seconds + "s. Confirm the set, then rest.", 3800);
     return true;
   };
-  setInterval(() => {
+  setInterval(background(() => {
     var _a2;
     const session = (_a2 = A.s()) == null ? void 0 : _a2.session;
     if (!session) return;
@@ -2713,7 +2769,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if ($("floating-timer-text")) $("floating-timer-text").textContent = A.time(left);
     if ($("timer-ring")) $("timer-ring").setAttribute("stroke-dashoffset", String(320.44 * (1 - Math.min(1, left / Math.max(1, timer.total)))));
     if (timer.deadline <= Date.now()) expire();
-  }, 250);
+  }), 250);
   A.syncNativeTimer = (text = null) => {
     var _a2, _b;
     if (A.Store.error || !A.Store.native || !root.Native.timerState) return;
@@ -2734,15 +2790,16 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         A.render();
       }
     } catch (e) {
+      A.toast("Could not reconcile the saved timer state.", 6e3);
     }
   };
   root.onNativeTimerState = (text) => A.syncNativeTimer(text);
-  root.onNativeTimerFinished = (deadline) => {
+  root.onNativeTimerFinished = background((deadline) => {
     var _a2, _b;
     const t = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer;
     if (t && Math.abs(t.deadline - Number(deadline)) < 500) expire();
-  };
-  root.onNativeTimerCancelled = (deadline) => {
+  });
+  root.onNativeTimerCancelled = background((deadline) => {
     var _a2, _b;
     const t = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer;
     if (t && Math.abs(t.deadline - Number(deadline)) < 500) {
@@ -2751,13 +2808,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.save();
       A.render();
     }
-  };
-  root.onNativeWorkFinished = (deadline) => {
+  });
+  root.onNativeWorkFinished = background((deadline) => {
     var _a2, _b;
     const w = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.workTimer;
     if (w && Math.abs(w.deadline - Number(deadline)) < 500) expireWork(true);
-  };
-  root.onNativeWorkCancelled = (deadline) => {
+  });
+  root.onNativeWorkCancelled = background((deadline) => {
     var _a2;
     const s = A.s(), w = (_a2 = s == null ? void 0 : s.session) == null ? void 0 : _a2.workTimer;
     if (w && Math.abs(w.deadline - Number(deadline)) < 500) {
@@ -2765,7 +2822,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.save();
       A.render();
     }
-  };
+  });
   root.onNativeImport = (text) => A.importData(text);
   root.onNativeMessage = (text) => A.toast(text, 5e3);
   root.onNativePermissions = () => {
@@ -2793,7 +2850,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     return false;
   };
-  document.addEventListener("visibilitychange", () => {
+  document.addEventListener("visibilitychange", background(() => {
     var _a2, _b, _c;
     if (A.Store.error) return;
     if (document.visibilityState === "visible") {
@@ -2803,7 +2860,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.captureLog();
       A.save();
     }
-  });
+  }));
   A.render();
   if (A.Store.error) return;
   A.screenAwake();
@@ -2823,5 +2880,5 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (!workResumed) A.toast("Workout resumed. Your last set is safe.", 4e3);
     A.render();
   }
-  if (A.Store.isNew) A.save();
+  if (A.Store.isNew) background(A.save)();
 })(window);

@@ -2,6 +2,7 @@
 'use strict';
 const A=root.ForgeApp,E=A.E,h=A.escape,I=A.icon;
 const $=id=>document.getElementById(id);
+const background=fn=>(...args)=>{try{return fn(...args);}catch(e){A.render();A.toast('Could not save: '+e.message,7000);}};
 const n=(id,min,max,integer=false)=>{
   const el=$(id);if(!el||el.value.trim()==='')throw new Error('Please fill in '+(el?.getAttribute('aria-label')||id.replaceAll('-',' '))+'.');
   const value=Number(el.value);if(!Number.isFinite(value)||value<min||value>max||(integer&&!Number.isInteger(value)))throw new Error('Use '+(integer?'a whole number':'a number')+' from '+min+' to '+max+'.');return value;
@@ -108,7 +109,7 @@ A.importData=text=>{
       return;
     }
     const imported=A.Store.decode(text);
-    A.dialog('restore','Restore this workspace?',`<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>${imported.exercises.length}</strong></div><div class="summary-line"><span>Saved sessions</span><strong>${imported.sessions.length}</strong></div><div class="summary-line"><span>Body weight entries</span><strong>${imported.bodyweights.length}</strong></div><div class="summary-line"><span>Active workout</span><strong>${imported.session?'Yes · will resume':'No'}</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data ${I('upload','sm')}</button>`,{text});
+    A.dialog('restore','Restore this workspace?',`<p class="intro">This replaces <b>all current data</b>. Export a backup first if you want to keep it.</p><div class="summary-values"><div class="summary-line"><span>Exercises</span><strong>${imported.exercises.length}</strong></div><div class="summary-line"><span>Saved sessions</span><strong>${imported.sessions.length}</strong></div><div class="summary-line"><span>Body weight entries</span><strong>${imported.bodyweights.length}</strong></div><div class="summary-line"><span>Active workout</span><strong>${imported.session?'Yes · will resume':'No'}</strong></div></div><div class="notice">Restoring is all-or-nothing. Invalid or unsupported files are rejected without changing your data.</div>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-confirm">Restore all data ${I('upload','sm')}</button>`,{text,preview:A.Store.captureRestore()});
   }catch(e){A.toast('Restore rejected: '+e.message,7000);}
 };
 // Storage is written and verified before mutating UI or timer state. Never save again
@@ -125,9 +126,9 @@ const afterRestore=restored=>{
   }catch(e){return false;}
   return true;
 };
-const restore=(text,which)=>{
+const restore=(text,which,preview)=>{
   let restored;
-  try{restored=A.Store.restore(text,which);}
+  try{restored=A.Store.restore(text,which,preview);}
   catch(e){A.toast('Recovery failed: '+e.message,9000);return;}
   const timersReady=afterRestore(restored);
   A.toast('Workspace restored and saved.'+(timersReady?' Existing saved rows were preserved.':' Reopen Forge to reconnect the native timers.'),7000);
@@ -161,8 +162,13 @@ const actions={
     A.ui.planned=null;A.close();A.render();A.toast('Saved '+merged.matched+' manual target(s). Other workspace data was not changed.');
   },
   'nav':d=>{A.captureLog();A.save();A.navigate(d.route);},
+  'workspace-archives':()=>A.openArchives(),
+  'export-workspace-archive':d=>{
+    if(A.Store.native)root.Native.exportWorkspaceArchive(d.id);
+    else exportText(A.Store.browserArchive(d.id),'forge-safety-'+E.localDate()+'.json');
+  },
   'recover-previous':()=>A.openRecovery(),
-  'recover-confirm':()=>restore(A.ui.modal.data.text,'previous'),
+  'recover-confirm':()=>restore(A.ui.modal.data.text,'previous',A.ui.modal.data.preview),
   'raw-workspace':d=>{
     const text=A.Store.readRaw(d.row);
     if(text===null){A.toast('No saved '+d.row+' workspace was found.');return;}
@@ -411,13 +417,13 @@ const actions={
     exportText(JSON.stringify({...E.clone(A.s()),exportedAt:new Date().toISOString()},null,2),'forge-backup-'+E.localDate()+'.json');
   },
   'import':()=>{if(A.Store.native)root.Native.importBackup();else $('backup-file').click();},
-  'restore-confirm':()=>restore(A.ui.modal.data.text,'backup')
+  'restore-confirm':()=>restore(A.ui.modal.data.text,'backup',A.ui.modal.data.preview)
 };
 A.actions=actions;
 document.addEventListener('click',event=>{
   const target=event.target.closest('[data-action]');if(!target||target.disabled)return;
   const key=target.dataset.action,action=actions[key];if(!action)return;event.preventDefault();
-  if(A.Store.error&&!['import','recover-previous','recover-confirm','restore-confirm','close-modal','raw-workspace'].includes(key))return;
+  if(A.Store.error&&!['import','recover-previous','recover-confirm','restore-confirm','close-modal','raw-workspace','workspace-archives','export-workspace-archive'].includes(key))return;
   try{action(target.dataset,event,target);}catch(e){A.toast(e.message,5000);console.warn('Forge:',e.message);}
 });
 document.addEventListener('change',event=>{
@@ -438,13 +444,13 @@ document.addEventListener('change',event=>{
     if(el.id==='backup-file'&&el.files?.length){const file=el.files[0];if(file.size>64*1024*1024)throw new Error('Backup exceeds the 64 MB limit.');file.text().then(A.importData).catch(e=>A.toast(e.message));el.value='';}
   }catch(e){A.toast(e.message,6000);}
 });
-document.addEventListener('input',event=>{
+document.addEventListener('input',background(event=>{
   if(A.Store.error)return;
   const el=event.target;
   if(el.id==='exercise-search'){const caret=el.selectionStart;A.ui.search=el.value;A.render();$('exercise-search')?.focus();$('exercise-search')?.setSelectionRange(caret,caret);}
   if(['log-reps','log-weight','log-note','log-failed'].includes(el.id)){A.captureLog();A.save();}
   if(el.id==='finish-note'&&A.s()?.session){A.s().session.note=el.value.slice(0,5000);A.save();}
-});
+}));
 document.addEventListener('keydown',event=>{
   if(!A.ui.modal)return;
   if(event.key==='Escape'){A.close();return;}
@@ -468,7 +474,7 @@ const expireWork=complete=>{
   A.toast((result.early?'Hold ended after ':'Hold complete: ')+result.seconds+'s. Confirm the set, then rest.',3800);
   return true;
 };
-setInterval(()=>{
+setInterval(background(()=>{
   const session=A.s()?.session;if(!session)return;
   const work=session.workTimer;
   if(work){
@@ -484,7 +490,7 @@ setInterval(()=>{
   if($('floating-timer-text'))$('floating-timer-text').textContent=A.time(left);
   if($('timer-ring'))$('timer-ring').setAttribute('stroke-dashoffset',String(320.44*(1-Math.min(1,left/Math.max(1,timer.total)))));
   if(timer.deadline<=Date.now())expire();
-},250);
+}),250);
 A.syncNativeTimer=(text=null)=>{
   if(A.Store.error||!A.Store.native||!root.Native.timerState)return;
   try{
@@ -495,13 +501,13 @@ A.syncNativeTimer=(text=null)=>{
     // A hold countdown that finished while the WebView was closed completes exactly once.
     if(w&&Number(status.workDelivered)===w.deadline)expireWork(true);
     else if(w&&Number(status.workCancelled)===w.deadline){s.session.workTimer=null;A.save();A.render();}
-  }catch(e){}
+  }catch(e){A.toast('Could not reconcile the saved timer state.',6000);}
 };
 root.onNativeTimerState=text=>A.syncNativeTimer(text);
-root.onNativeTimerFinished=deadline=>{const t=A.s()?.session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500)expire();};
-root.onNativeTimerCancelled=deadline=>{const t=A.s()?.session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500){A.captureLog();A.s().session.timer=null;A.save();A.render();}};
-root.onNativeWorkFinished=deadline=>{const w=A.s()?.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500)expireWork(true);};
-root.onNativeWorkCancelled=deadline=>{const s=A.s(),w=s?.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500){s.session.workTimer=null;A.save();A.render();}};
+root.onNativeTimerFinished=background(deadline=>{const t=A.s()?.session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500)expire();});
+root.onNativeTimerCancelled=background(deadline=>{const t=A.s()?.session?.timer;if(t&&Math.abs(t.deadline-Number(deadline))<500){A.captureLog();A.s().session.timer=null;A.save();A.render();}});
+root.onNativeWorkFinished=background(deadline=>{const w=A.s()?.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500)expireWork(true);});
+root.onNativeWorkCancelled=background(deadline=>{const s=A.s(),w=s?.session?.workTimer;if(w&&Math.abs(w.deadline-Number(deadline))<500){s.session.workTimer=null;A.save();A.render();}});
 root.onNativeImport=text=>A.importData(text);
 root.onNativeMessage=text=>A.toast(text,5000);
 root.onNativePermissions=()=>{if(A.ui.route==='settings'&&!A.ui.modal)A.render();};
@@ -509,7 +515,7 @@ root.onNativePermissions=()=>{if(A.ui.route==='settings'&&!A.ui.modal)A.render()
 // finished while the WebView was paused.
 root.onNativeResume=()=>{if(A.Store.error)return;A.screenAwake();A.syncNativeTimer();};
 root.onNativeBack=()=>{if(A.ui.modal){A.close();return true;}if(A.Store.error)return false;if(A.ui.route!=='today'&&!A.s()?.session){A.navigate('today');return true;}if(A.ui.route!=='session'&&A.s()?.session){A.navigate('session');return true;}return false;};
-document.addEventListener('visibilitychange',()=>{if(A.Store.error)return;if(document.visibilityState==='visible'){A.screenAwake();if(A.s()?.session?.timer&&A.s()?.session.timer.deadline<=Date.now())expire();}else{A.captureLog();A.save();}});
+document.addEventListener('visibilitychange',background(()=>{if(A.Store.error)return;if(document.visibilityState==='visible'){A.screenAwake();if(A.s()?.session?.timer&&A.s()?.session.timer.deadline<=Date.now())expire();}else{A.captureLog();A.save();}}));
 A.render();
 if(A.Store.error)return;
 A.screenAwake();if(A.Store.native)syncReminders();
@@ -526,5 +532,5 @@ if(A.s().session){
   A.render();
 }
 // A load is not a user edit. Do not rotate recovery rows on startup.
-if(A.Store.isNew)A.save();
+if(A.Store.isNew)background(A.save)();
 })(window);

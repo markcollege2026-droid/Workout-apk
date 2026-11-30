@@ -65,10 +65,7 @@ A.chart=(points,field,color='#ff795b',bars=false)=>{
 };
 let toastTimeout;
 A.toast=(text,ms=3500)=>{const t=document.getElementById('toast');t.textContent=text;t.classList.add('show');clearTimeout(toastTimeout);toastTimeout=setTimeout(()=>t.classList.remove('show'),ms);};
-A.save=()=>{
-  try{Store.save();A.screenAwake?.();}
-  catch(e){A.toast('Could not save: '+e.message+'. Export a backup now.',9000);console.error(e);}
-};
+A.save=()=>{Store.save();A.screenAwake?.();};
 // A manual override must be identifiable everywhere a target is shown.
 A.targetFlags=t=>{
   if(!t)return '';
@@ -87,7 +84,7 @@ const navs=[['today','home','Overview'],['session','workout','Workout'],['progre
 A.render=()=>{
   const s=A.s();const route=A.ui.route;
   if(Store.error){
-    document.getElementById('app').innerHTML=`<main class="content"><section class="card"><h1>Saved workspace needs attention</h1><p class="notice" role="alert">${A.escape(Store.error)}</p><p>Training is locked to protect your saved data. Forge has not created a new workspace. Save the raw files before trying a restore.</p><div class="flex gap-sm" style="flex-wrap:wrap"><button class="btn primary" data-action="recover-previous">Inspect previous workspace</button><button class="btn ghost" data-action="raw-workspace" data-row="current">Export raw current</button><button class="btn ghost" data-action="raw-workspace" data-row="previous">Export raw previous</button><button class="btn ghost" data-action="import">Import a known-good backup</button></div></section></main>`;
+    document.getElementById('app').innerHTML=`<main class="content"><section class="card"><h1>Saved workspace needs attention</h1><p class="notice" role="alert">${A.escape(Store.error)}</p><p>Training is locked to protect your saved data. Forge has not created a new workspace. Save the raw files before trying a restore.</p><div class="flex gap-sm" style="flex-wrap:wrap"><button class="btn primary" data-action="recover-previous">Inspect previous workspace</button><button class="btn ghost" data-action="workspace-archives">Safety archives</button><button class="btn ghost" data-action="raw-workspace" data-row="current">Export raw current</button><button class="btn ghost" data-action="raw-workspace" data-row="previous">Export raw previous</button><button class="btn ghost" data-action="import">Import a known-good backup</button></div></section></main>`;
     return;
   }
   const nav=navs.map(([id,ico,label])=>`<button class="nav-item ${route===id?'active':''}" data-action="nav" data-route="${id}">${A.icon(ico)}<span>${label}</span>${id==='session'&&s.session?'<span class="nav-dot"></span>':''}</button>`).join('');

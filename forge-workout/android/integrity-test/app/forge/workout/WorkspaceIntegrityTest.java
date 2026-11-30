@@ -50,16 +50,32 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
                 throw new AssertionError("the database rejection was ignored");
             } catch (SQLiteException expected) { /* simulated write failure rolls back */ }
             check(broken.equals(db.row(1).getString("state")) && legacy.equals(db.row(2).getString("state")), "failed restore changed the rows");
-            try (Cursor c = sql.rawQuery("SELECT count(*) FROM sqlite_master WHERE name='workspace_recovery'",null)) {
+            try (Cursor c = sql.rawQuery("SELECT count(*) FROM sqlite_master WHERE name='workspace_archive'",null)) {
                 check(c.moveToFirst() && c.getInt(0)==0, "failed restore did not roll back the archive step");
             }
             sql.execSQL("DROP TRIGGER reject_write");
             db.persist(migrated, broken, legacy, true);
-            check(migrated.equals(db.row(1).getString("state")) && broken.equals(db.row(2).getString("state")), "validated replacement was not persisted");
-            try (Cursor c = sql.rawQuery("SELECT state,modified FROM workspace_recovery ORDER BY row_id",null)) {
+            check(migrated.equals(db.row(1).getString("state")) && legacy.equals(db.row(2).getString("state")), "validated replacement was not persisted");
+            try (Cursor c = sql.rawQuery("SELECT state,modified FROM workspace_archive ORDER BY row_id",null)) {
                 check(c.moveToNext() && broken.equals(c.getString(0)) && c.getLong(1)==101, "raw current row was not archived");
                 check(c.moveToNext() && legacy.equals(c.getString(0)) && c.getLong(1)==202, "raw previous row was not archived");
             }
+            String revision=db.readWorkspace().getString("revision");
+            sql.execSQL("UPDATE workspace SET modified=modified+1 WHERE id=2");
+            try{db.persist(broken,migrated,null,true,null,revision);throw new AssertionError("stale row identity accepted");}
+            catch(IllegalStateException expected){ }
+            sql.execSQL("CREATE TRIGGER damage_archive AFTER INSERT ON workspace_archive BEGIN UPDATE workspace_archive SET state=x'00' WHERE rowid=NEW.rowid; END");
+            try{db.persist(broken,migrated,null,true,null,db.readWorkspace().getString("revision"));throw new AssertionError("bad archive accepted");}
+            catch(IllegalStateException expected){ }
+            sql.execSQL("DROP TRIGGER damage_archive");
+            check(migrated.equals(db.row(1).getString("state"))&&db.archives().length()==2,"bad archive was not rolled back");
+            try(Cursor c=sql.rawQuery("SELECT rowid FROM workspace_archive WHERE row_id=1",null)){
+                check(c.moveToFirst()&&Arrays.equals(db.archiveBytes("workspace_archive:"+c.getLong(0)),broken.getBytes(java.nio.charset.StandardCharsets.UTF_8)),"archive export differs from original");
+            }
+            sql.execSQL("DELETE FROM workspace");
+            check(!db.readWorkspace().getBoolean("available")&&db.readWorkspace().getBoolean("recovery"),"archive-only state looked fresh");
+            try{db.persist(migrated,null,null,false);throw new AssertionError("seed replaced archive-only state");}catch(IllegalStateException expected){ }
+            db.persist(migrated,null,null,true,null,db.readWorkspace().getString("revision"));
             char[] payload = new char[2_200_000];Arrays.fill(payload,'x');payload[65_535]='\u00e9';
             String large = "{\"version\":2,\"unknown\":\""+new String(payload)+"\"}";
             db.persist(large, migrated, null, false);

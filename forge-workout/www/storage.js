@@ -5,13 +5,39 @@ const store={native,error:null,errorCode:null,state:null};
 const CURRENT='forge.workout.v1',PREVIOUS=CURRENT+'.previous';
 let baseline=null, original=null;
 const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
+const PREFIX=CURRENT+'.safety.';
+const browserKeys=()=>Object.keys(localStorage).filter(k=>k.startsWith(PREFIX));
 const current=()=>{
-  if(!native)return localStorage.getItem(CURRENT);
+  if(!native){
+    const text=localStorage.getItem(CURRENT),previous=localStorage.getItem(PREVIOUS),modified=localStorage.getItem(PREVIOUS+'.modified');
+    return {text,recovery:previous!==null||modified!==null||browserKeys().length>0,revision:JSON.stringify([text,previous,modified])};
+  }
   const row=JSON.parse(root.Native.workspaceCurrent());
-  if(row.error)fail('storage_read','The database could not be read.');
-  return row.available?row.state:null;
+  if(!row||row.error||typeof row.available!=='boolean'||typeof row.recovery!=='boolean'||typeof row.revision!=='string'||!row.revision||
+     (row.available?typeof row.state!=='string':row.state!=null))fail('storage_read','The database could not be read safely.');
+  return {text:row.available?row.state:null,recovery:row.recovery,revision:row.revision};
+};
+store.captureRestore=()=>{
+  const info=current();
+  if(info.text!==original)fail('workspace_changed','Saved data changed. Reload Forge before restoring.');
+  return {rows:info.revision,live:JSON.stringify(store.state)};
+};
+store.archives=()=>{
+  if(native){
+    const entries=JSON.parse(root.Native.workspaceArchives());
+    if(!Array.isArray(entries))fail('storage_read','Safety archives could not be read.');
+    return entries;
+  }
+  return browserKeys().reverse().map(id=>({id,operation:'Browser safety copy',row:null}));
+};
+store.browserArchive=id=>{
+  if(native||typeof id!=='string'||!id.startsWith(PREFIX))fail('storage_read','Unknown safety archive.');
+  const text=localStorage.getItem(id);
+  if(text===null)fail('storage_read','Safety archive not found.');
+  return text;
 };
 store.decode=text=>{
+  if(text==='')fail('empty_workspace','The saved workspace is present but empty.');
   let parsed;
   try{parsed=JSON.parse(text);}catch(e){fail('invalid_json','The stored text is not valid JSON (it may be damaged or truncated).');}
   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))fail('invalid_workspace','The JSON is not a workspace object.');
@@ -37,38 +63,33 @@ store.previous=()=>{
   try{
     if(native){
       const info=JSON.parse(root.Native.previousState());
-      return {available:!!info.available,modified:Number(info.modified)||null,text:info.state,error:info.error||null};
+      if(!info||info.error||typeof info.available!=='boolean'||(info.available?typeof info.state!=='string':info.state!=null))
+        fail('storage_read','The previous workspace could not be read.');
+      return {available:info.available,modified:Number(info.modified)||null,text:info.state,error:null};
     }
     const text=localStorage.getItem(PREVIOUS);
     return {available:text!==null,modified:Number(localStorage.getItem(PREVIOUS+'.modified'))||null,text,error:null};
   }catch(e){return {available:false,text:null,modified:null,error:'The previous workspace could not be read.'};}
 };
 store.readRaw=which=>{
-  if(which==='current')return current();
+  if(which==='current')return current().text;
   const info=store.previous();
   if(info.error)fail('storage_read',info.error);
   return info.available?info.text:null;
 };
 try{
-  original=current();
+  const info=current();original=info.text;
   if(original!==null){
     store.state=store.decode(original);
     baseline=JSON.stringify(store.state);
   }else{
-    const previous=store.previous();
-    if(previous.error)fail('storage_read','Forge could not check for a previous workspace.');
-    if(previous.available)fail('missing_current','The current workspace is missing, but a previous copy exists.');
+    if(info.recovery)fail('missing_current','The current workspace is missing, but a previous copy or safety archive exists.');
     store.state=root.ForgeSeed.createState();store.isNew=true;
   }
 }catch(e){store.state=null;store.error=e.code?e.message:'Saved data could not be read.';store.errorCode=e.code||'storage_read';}
 
-const rotateBrowser=(old,next,archive)=>{
+const rotateBrowser=(old,next)=>{
   const previous=localStorage.getItem(PREVIOUS),modified=localStorage.getItem(PREVIOUS+'.modified');
-  if(archive){
-    // Keep the originals under a unique key before attempting any replacement.
-    const safety=JSON.stringify({current:old,previous,previousModified:modified});
-    localStorage.setItem(CURRENT+'.safety.'+E.uid(),safety);
-  }
   try{
     if(old!==null){localStorage.setItem(PREVIOUS,old);localStorage.setItem(PREVIOUS+'.modified',String(Date.now()));}
     localStorage.setItem(CURRENT,next);
@@ -80,7 +101,7 @@ const rotateBrowser=(old,next,archive)=>{
   }
 };
 const checked=result=>{if(result!=='ok')throw new Error(result||'The workspace was not persisted.');};
-store.save=function(candidate=store.state,sessionId=null){
+const persist=function(candidate,sessionId){
   if(store.error||!store.state)fail('workspace_locked','Saved data is locked for recovery.');
   if(JSON.stringify(candidate)===baseline)return false;
   E.validate(candidate);
@@ -92,22 +113,42 @@ store.save=function(candidate=store.state,sessionId=null){
     }else checked(root.Native.saveState(raw,original));
   }
   else{
-    if(current()!==original)fail('workspace_changed','The saved workspace changed. Reload Forge before editing.');
-    rotateBrowser(original,raw,false);
+    const info=current();
+    if(info.text!==original||(original===null&&info.recovery))fail('workspace_changed','The saved workspace changed or recovery material exists. Reload Forge before editing.');
+    rotateBrowser(original,raw);
   }
   store.isNew=false;original=raw;Object.assign(store.state,next);baseline=raw;
   return true;
 };
-store.restore=function(text,which){
-  const next=store.decode(text);next.updatedAt=Date.now();
+store.save=function(candidate=store.state,sessionId=null){
+  try{return persist(candidate,sessionId);}
+  catch(e){
+    if(candidate===store.state&&baseline!==null)store.state=JSON.parse(baseline);
+    else if(store.isNew){store.state=null;store.errorCode='storage_read';store.error='Forge could not confirm the first workspace write. Reload before trying again.';}
+    throw e;
+  }
+};
+store.restore=function(text,which,preview=store.captureRestore()){
+  const next=store.decode(text);
+  if(which!=='targets')next.updatedAt=Date.now();
   const raw=JSON.stringify(next);
   if(store.errorCode==='storage_read')fail('storage_read','Storage must be readable before it can be replaced safely.');
+  const info=current();
+  if(info.text!==original||info.revision!==preview.rows||JSON.stringify(store.state)!==preview.live)
+    fail('workspace_changed','Saved data changed. Reopen the restore preview.');
   if(native){
-    checked(which==='previous'?root.Native.restorePrevious(text,raw,original):root.Native.restoreBackup(raw,original));
+    checked(which==='previous'?root.Native.restorePrevious(text,raw,original,preview.rows):root.Native.restoreBackup(raw,original,preview.rows));
   }else{
-    const old=current();
-    if(old!==original||(which==='previous'&&store.readRaw('previous')!==text))fail('workspace_changed','Saved data changed. Reopen the recovery dialog.');
-    rotateBrowser(old,raw,true);
+    if(which==='previous'&&store.readRaw('previous')!==text)fail('workspace_changed','Saved data changed. Reopen the recovery dialog.');
+    // localStorage is not a multi-record transaction. Never overwrite row 2 on restore.
+    // Write and verify a separate, exportable safety record before the single-key swap.
+    const safety=JSON.stringify({savedAt:Date.now(),current:original,previous:localStorage.getItem(PREVIOUS),previousModified:localStorage.getItem(PREVIOUS+'.modified')});
+    const key=PREFIX+E.uid();
+    if(localStorage.getItem(key)!==null)fail('storage_write','Safety archive ID collision.');
+    localStorage.setItem(key,safety);
+    if(localStorage.getItem(key)!==safety||current().revision!==preview.rows)fail('storage_write','Safety copy or workspace verification failed. Nothing was replaced.');
+    localStorage.setItem(CURRENT,raw);
+    if(localStorage.getItem(CURRENT)!==raw)fail('workspace_changed','The workspace changed during restore. Reload Forge and check the safety archive.');
   }
   // Switching the visible workspace is contingent on the storage operation succeeding.
   store.isNew=false;store.state=next;store.error=null;store.errorCode=null;original=raw;baseline=raw;
