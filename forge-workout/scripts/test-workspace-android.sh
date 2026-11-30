@@ -22,5 +22,9 @@ mkdir -p "$WORK"/{classes,dex}
 adb install release/Forge-Workout.apk
 adb install "$WORK/test.apk"
 adb shell am instrument -w app.forge.workout.integritytest/app.forge.workout.WorkspaceIntegrityTest | tee "$WORK/test.log"
-grep -Fq FORGE_INTEGRITY_PASS "$WORK/test.log"
-! grep -Fq FORGE_INTEGRITY_FAIL "$WORK/test.log"
+if ! grep -Fq FORGE_INTEGRITY_PASS "$WORK/test.log" || grep -Fq FORGE_INTEGRITY_FAIL "$WORK/test.log"; then
+  # Keep the synthetic fixture error visible when Actions log download is unavailable.
+  detail=$(grep -m1 -E 'FORGE_INTEGRITY_FAIL|INSTRUMENTATION_FAILED|shortMsg=' "$WORK/test.log" || true)
+  echo "::error::Android SQLite fixture failed ${detail//%/%25}"
+  exit 1
+fi

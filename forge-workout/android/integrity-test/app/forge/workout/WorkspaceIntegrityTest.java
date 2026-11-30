@@ -57,8 +57,8 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
             db.persist(migrated, broken, legacy, true);
             check(migrated.equals(db.row(1).getString("state")) && legacy.equals(db.row(2).getString("state")), "validated replacement was not persisted");
             try (Cursor c = sql.rawQuery("SELECT state,modified FROM workspace_archive ORDER BY row_id",null)) {
-                check(c.moveToNext() && broken.equals(c.getString(0)) && c.getLong(1)==101, "raw current row was not archived");
-                check(c.moveToNext() && legacy.equals(c.getString(0)) && c.getLong(1)==202, "raw previous row was not archived");
+                check(c.moveToNext() && Arrays.equals(c.getBlob(0),broken.getBytes(java.nio.charset.StandardCharsets.UTF_8)) && c.getLong(1)==101, "raw current row was not archived");
+                check(c.moveToNext() && Arrays.equals(c.getBlob(0),legacy.getBytes(java.nio.charset.StandardCharsets.UTF_8)) && c.getLong(1)==202, "raw previous row was not archived");
             }
             String revision=db.readWorkspace().getString("revision");
             sql.execSQL("UPDATE workspace SET modified=modified+1 WHERE id=2");
