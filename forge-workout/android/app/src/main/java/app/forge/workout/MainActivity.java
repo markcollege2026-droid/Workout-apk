@@ -45,8 +45,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         current = new WeakReference<>(this);
         db = new WorkspaceDatabase(this,"forge.sqlite");
-        EmailBackups.Config emailConfig=new EmailBackups.Config(this);
-        if(emailConfig.ready())EmailBackupJob.schedule(this,true);
+        EmailBackupJob.reconcile(this);
         TimerSignals.channels(this);
         getWindow().setStatusBarColor(0xff101114);
         getWindow().setNavigationBarColor(0xff15161b);
@@ -116,14 +115,22 @@ public class MainActivity extends Activity {
         WorkspaceDatabase(Context context,String name){
             // Android's default corruption handler may delete the DB and its sidecars.
             // Report the error to the recovery UI instead; do not repair or delete here.
-            super(context,name,null,1, damaged -> Log.w("Forge","Workspace storage integrity error; original files retained"));
+            super(context,name,null,2, damaged -> Log.w("Forge","Workspace storage integrity error; original files retained"));
             setWriteAheadLoggingEnabled(true);
         }
         @Override public void onCreate(SQLiteDatabase db){
+            try(Cursor c=db.rawQuery("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name<>'android_metadata' LIMIT 1",null)){
+                if(c.moveToFirst())throw new IllegalStateException("Unexpected unversioned database");
+            }
             db.execSQL("CREATE TABLE workspace (id INTEGER PRIMARY KEY, state TEXT NOT NULL, modified INTEGER NOT NULL)");
+            EmailBackups.createTable(db);
         }
         @Override public void onUpgrade(SQLiteDatabase db,int oldV,int newV){
-            throw new IllegalStateException("Unexpected workspace database schema");
+            if(oldV!=1||newV!=2||!table(db,"workspace"))throw new IllegalStateException("Unexpected workspace database schema");
+            // A and the installed base both use user_version 1. Do not rewrite workspace
+            // rows, timestamps, or archives. A creates its original outbox lazily.
+            try(Cursor c=db.rawQuery("SELECT id,state,modified FROM workspace LIMIT 0",null)){c.getColumnNames();}
+            EmailBackups.upgradeFrom1(db);
         }
         private static boolean table(SQLiteDatabase db,String name){
             try(Cursor c=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",new String[]{name})){return c.moveToFirst();}
@@ -203,6 +210,14 @@ public class MainActivity extends Activity {
                 return result;
             }finally{sql.endTransaction();}
         }
+        synchronized byte[] workspaceBytes(int id){
+            SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
+            try{
+                Raw r=raw(sql,"workspace","id",id);
+                if(r==null)throw new IllegalStateException("Workspace row not found");
+                return r.bytes;
+            }finally{sql.endTransaction();}
+        }
         synchronized byte[] archiveBytes(String id){
             if(id==null||!id.matches("workspace_(archive|recovery):[0-9]{1,19}"))throw new IllegalArgumentException("Invalid archive ID");
             String[] parts=id.split(":");SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
@@ -273,11 +288,19 @@ public class MainActivity extends Activity {
         @JavascriptInterface public String workspaceArchives(){
             try{return db.archives().toString();}catch(Exception e){return "null";}
         }
+        @JavascriptInterface public void exportRawWorkspace(String which){
+            if(!"current".equals(which)&&!"previous".equals(which))return;
+            files.execute(()->{
+                try{byte[] bytes=db.workspaceBytes("current".equals(which)?1:2);
+                    runOnUiThread(()->beginExport(bytes,"forge-raw-"+which+".bin","application/octet-stream"));}
+                catch(Exception e){runOnUiThread(()->message("The original row is absent or could not be exported safely."));}
+            });
+        }
         @JavascriptInterface public void exportWorkspaceArchive(String id){
-            new Thread(()->{
+            files.execute(()->{
                 try{byte[] bytes=db.archiveBytes(id);runOnUiThread(()->beginExport(bytes,"forge-"+id.replace(':','-')+".bin","application/octet-stream"));}
                 catch(Exception e){runOnUiThread(()->message("The archive could not be exported."));}
-            }).start();
+            });
         }
         @JavascriptInterface public String saveState(String json,String expectedCurrent){
             return persistWorkspace(json,expectedCurrent,null,false,null);
@@ -290,6 +313,7 @@ public class MainActivity extends Activity {
             }catch(IllegalStateException e){return e.getMessage();}
             catch(Exception e){return "Workspace write failed. No restore was confirmed.";}
         }
+        @JavascriptInterface public boolean emailBackupEnabled(){return new EmailBackups.Config(MainActivity.this).enabled;}
         @JavascriptInterface public String commitWorkout(String json,String expectedCurrent,String sessionId,String snapshot){
             try{
                 if(!supportedState(new JSONObject(json)))return "Unsupported workspace version.";
@@ -298,6 +322,9 @@ public class MainActivity extends Activity {
                 db.persist(json,expectedCurrent,null,false,event);
                 if(event!=null)EmailBackupJob.schedule(MainActivity.this,true);
                 return "ok";
+            }catch(IllegalStateException e){
+                if("Email event identity conflict. The original snapshot was retained.".equals(e.getMessage()))return "Email event identity conflict. Your workout was not committed and is still open.";
+                return "The workout could not be saved. Your active workout is still open.";
             }catch(Exception e){return "The workout could not be saved. Your active workout is still open.";}
         }
         @JavascriptInterface public String emailBackupStatus(){
@@ -316,7 +343,8 @@ public class MainActivity extends Activity {
             if(!"test".equals(kind)&&!"manual".equals(kind))return "Unknown email action.";
             try{
                 EmailBackups.Config config=new EmailBackups.Config(MainActivity.this);
-                EmailBackups.enqueue(db.getWritableDatabase(),EmailBackups.Event.create(config,kind,"",snapshot));
+                SQLiteDatabase sql=db.getWritableDatabase();sql.beginTransaction();
+                try{EmailBackups.enqueue(sql,EmailBackups.Event.create(config,kind,"",snapshot));sql.setTransactionSuccessful();}finally{sql.endTransaction();}
                 EmailBackupJob.schedule(MainActivity.this,true);return "ok";
             }catch(IllegalArgumentException e){return e.getMessage();}
             catch(Exception e){return "The email was not queued.";}
@@ -328,6 +356,14 @@ public class MainActivity extends Activity {
                 EmailBackups.retry(db.getWritableDatabase(),config);
                 EmailBackupJob.schedule(MainActivity.this,true);return "ok";
             }catch(Exception e){return "Could not schedule a retry.";}
+        }
+        @JavascriptInterface public String checkEmailBackups(){
+            try{
+                EmailBackups.Config config=new EmailBackups.Config(MainActivity.this);
+                if(!config.ready())return "Save the recipient, Apps Script URL and token first.";
+                EmailBackups.checkRelay(db.getWritableDatabase(),config);
+                EmailBackupJob.schedule(MainActivity.this,true);return "ok";
+            }catch(Exception e){return "Could not schedule the relay status check.";}
         }
         private boolean screenAwake;
         /** The WebView reports the desired state on every save; only changes touch the window. */
@@ -414,8 +450,22 @@ public class MainActivity extends Activity {
             files.execute(()->{try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 if(in==null)throw new Exception("Cannot open file");byte[] buffer=new byte[8192];int read,total=0;
                 while((read=in.read(buffer))!=-1){total+=read;if(total>64*1024*1024)throw new Exception("Backup exceeds the 64 MB safety limit");out.write(buffer,0,read);}
-                callback("onNativeImport",StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString());
+                String text=StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString();
+                if(total>EmailBackups.MAX_BYTES&&targetDocument(text))throw new Exception("Target backup exceeds the 240,000 UTF-8 byte limit");
+                callback("onNativeImport",text);
             }catch(Exception e){message("Restore failed: "+e.getMessage());}});
         }
     }
+    private static boolean targetDocument(String text){
+        try(android.util.JsonReader reader=new android.util.JsonReader(new java.io.StringReader(text))){
+            reader.beginObject();
+            while(reader.hasNext()){
+                if("format".equals(reader.nextName())&&reader.peek()==android.util.JsonToken.STRING){
+                    if("forge-targets".equals(reader.nextString()))return true;
+                }else reader.skipValue();
+            }
+        }catch(Exception e){ /* The WebView will reject invalid JSON without replacing anything. */ }
+        return false;
+    }
+
 }

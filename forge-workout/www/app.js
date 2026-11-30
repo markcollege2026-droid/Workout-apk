@@ -53,8 +53,8 @@ A.finishWorkTimer=options=>{
   A.scheduleTimer();A.save();A.render();
   return result;
 };
-A.captureLog=(strict=false)=>{
-  const sess=A.s()?.session,rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec||!$('log-reps'))return;
+A.captureLog=(strict=false,sess=A.s()?.session)=>{
+  const rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec||!$('log-reps'))return;
   if(strict){rec.reps=n('log-reps',0,3600,true);rec.weight=n('log-weight',0,1000);}
   else{const rr=Number($('log-reps').value),ww=Number($('log-weight').value);if(Number.isInteger(rr)&&rr>=0&&rr<=3600)rec.reps=rr;if(Number.isFinite(ww)&&ww>=0&&ww<=1000)rec.weight=ww;}
   rec.note=$('log-note')?.value.slice(0,2000)||'';
@@ -68,14 +68,15 @@ A.buildPlan=()=>{
 A.refreshPlanned=()=>{if(A.ui.planned&&!A.s().session)A.ui.planned=E.plan(A.s(),A.s().settings.selectedBlocks,A.s().settings.budget);};
 const syncReminders=()=>{if(A.Store.native)root.Native.setReminders(JSON.stringify(A.s().settings.reminders));};
 const refreshActiveTimer=()=>{if(A.s().session?.timer)A.scheduleTimer();};
-const confirmPending=()=>{
-  const sess=A.s()?.session,rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec)return;
-  A.captureLog(true);rec.confirmed=true;rec.failed=rec.failed||(!rec.warmup&&rec.reps<rec.min);sess.pendingLogId=null;
+const confirmPending=(sess=A.s()?.session)=>{
+  const rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec)return;
+  A.captureLog(true,sess);rec.confirmed=true;rec.failed=rec.failed||(!rec.warmup&&rec.reps<rec.min);sess.pendingLogId=null;
 };
 const commitActual=()=>{
-  const sess=A.s().session;if(!sess)return;
-  confirmPending();if($('finish-note'))sess.note=$('finish-note').value.slice(0,5000);
-  const staged=E.clone(A.s()),done=E.finishSession(staged);
+  if(!A.s()?.session)return;
+  const staged=E.clone(A.s()),sess=staged.session;
+  confirmPending(sess);if($('finish-note'))sess.note=$('finish-note').value.slice(0,5000);
+  const done=E.finishSession(staged);
   // Commit history before reporting success, cancelling timers or scheduling delivery.
   // The native commit persists the enabled backup snapshot alongside history.
   A.Store.save(staged,done.id);
@@ -161,9 +162,10 @@ const actions={
   'email-send':()=>{
     // Persist outstanding workspace edits first; never email an unsaved target state.
     A.Store.save();
-    emailResult(root.Native.queueEmailBackup('manual',JSON.stringify(root.ForgeTargetBackup.legacySnapshot(A.s()))));
+    emailResult(root.Native.queueEmailBackup('manual',JSON.stringify(root.ForgeTargetBackup.create(A.s()))));
     A.openEmailBackups();A.toast('Target backup queued.');
   },
+  'email-check':()=>{emailResult(root.Native.checkEmailBackups());A.openEmailBackups();A.toast('Relay status check requested. No uncertain backup will be resent.');},
   'email-retry':()=>{emailResult(root.Native.retryEmailBackups());A.openEmailBackups();A.toast('Retry scheduled.');},
   'restore-targets-confirm':()=>{
     if(A.Store.error||!A.s()||A.s().session)throw new Error('Restore requires an unlocked workspace without an active workout.');
@@ -182,6 +184,7 @@ const actions={
   'recover-previous':()=>A.openRecovery(),
   'recover-confirm':()=>restore(A.ui.modal.data.text,'previous',A.ui.modal.data.preview),
   'raw-workspace':d=>{
+    if(A.Store.native){root.Native.exportRawWorkspace(d.row);return;}
     const text=A.Store.readRaw(d.row);
     if(text===null){A.toast('No saved '+d.row+' workspace was found.');return;}
     exportText(text,'forge-raw-'+d.row+'-'+E.localDate()+'.json');
@@ -458,7 +461,7 @@ document.addEventListener('change',event=>{
     if(el.id==='reminder-time'){if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(el.value))throw new Error('Choose a valid reminder time.');s.settings.reminders.time=el.value;A.save();syncReminders();}
     if(['log-reps','log-weight','log-note','log-failed'].includes(el.id)){A.captureLog();A.save();}
     if(el.id==='edit-type'&&el.value==='bodyweight')$('edit-equipment').value='bodyweight';
-    if(el.id==='backup-file'&&el.files?.length){const file=el.files[0];if(file.size>64*1024*1024)throw new Error('Backup exceeds the 64 MB limit.');file.text().then(A.importData).catch(e=>A.toast(e.message));el.value='';}
+    if(el.id==='backup-file'&&el.files?.length){const file=el.files[0];if(file.size>64*1024*1024)throw new Error('Backup exceeds the 64 MB limit.');const reader=new FileReader();reader.onload=()=>{try{A.importData(new TextDecoder('utf-8',{fatal:true}).decode(reader.result));}catch(e){A.toast('Backup is not valid UTF-8.');}};reader.onerror=()=>A.toast('The backup file could not be read.');reader.readAsArrayBuffer(file);el.value='';}
   }catch(e){A.toast(e.message,6000);}
 });
 document.addEventListener('input',background(event=>{

@@ -5,7 +5,7 @@ const format='forge-targets', version=2, maxBytes=240000;
 const modes=['manual','accepted','default','initial','incomplete-manual','legacy-manual','ambiguous'];
 const forbidden=['__proto__','constructor','prototype'];
 const validId=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,80}$/.test(id)&&!forbidden.includes(id);
-const validTime=n=>Number.isSafeInteger(n)&&n>=0&&n<=1e14;
+const validTime=n=>Number.isFinite(n)&&n>=0&&n<=1e14;
 const manual=mode=>['manual','initial','incomplete-manual','legacy-manual'].includes(mode);
 const ambiguous=mode=>['legacy-manual','incomplete-manual','ambiguous'].includes(mode);
 const unit=e=>e.type==='timed'?'seconds':'reps';
@@ -95,11 +95,6 @@ function merge(state,backup,{resetDefaults=false}={}){
   }
   return {...result,state:{...state,targets}};
 }
-// Keep the currently deployed v1 relay working until the wire protocol changes.
-function legacySnapshot(state,createdAt=Date.now()){
-  return {format,version:1,createdAt,workspaceVersion:state.version,targets:create(state,createdAt).targets
-    .filter(t=>manual(t.mode)&&t.weight!==null).map(({exerciseId,weight,reps,overriddenAt})=>({exerciseId,weight,reps,manual:true,overriddenAt}))};
-}
-const api={legacySnapshot,format,version,maxBytes,create,decode,parse,merge,classify};
+const api={format,version,maxBytes,create,decode,parse,merge,classify};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.ForgeTargetBackup=api;
 })(typeof window==='undefined'?globalThis:window);

@@ -1010,7 +1010,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   const modes = ["manual", "accepted", "default", "initial", "incomplete-manual", "legacy-manual", "ambiguous"];
   const forbidden = ["__proto__", "constructor", "prototype"];
   const validId = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(id) && !forbidden.includes(id);
-  const validTime = (n) => Number.isSafeInteger(n) && n >= 0 && n <= 1e14;
+  const validTime = (n) => Number.isFinite(n) && n >= 0 && n <= 1e14;
   const manual = (mode) => ["manual", "initial", "incomplete-manual", "legacy-manual"].includes(mode);
   const ambiguous = (mode) => ["legacy-manual", "incomplete-manual", "ambiguous"].includes(mode);
   const unit = (e) => e.type === "timed" ? "seconds" : "reps";
@@ -1125,10 +1125,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
     return __spreadProps(__spreadValues({}, result), { state: __spreadProps(__spreadValues({}, state), { targets }) });
   }
-  function legacySnapshot(state, createdAt = Date.now()) {
-    return { format, version: 1, createdAt, workspaceVersion: state.version, targets: create(state, createdAt).targets.filter((t) => manual(t.mode) && t.weight !== null).map(({ exerciseId, weight, reps, overriddenAt }) => ({ exerciseId, weight, reps, manual: true, overriddenAt })) };
-  }
-  const api = { legacySnapshot, format, version, maxBytes, create, decode, parse, merge, classify };
+  const api = { format, version, maxBytes, create, decode, parse, merge, classify };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.ForgeTargetBackup = api;
 })(typeof window === "undefined" ? globalThis : window);
@@ -1263,8 +1260,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     E.validate(candidate);
     const next = __spreadProps(__spreadValues({}, candidate), { updatedAt: Date.now() }), raw = JSON.stringify(next);
     if (native) {
-      if (sessionId && root.Native.commitWorkout) {
-        const snapshot = JSON.stringify(root.ForgeTargetBackup.legacySnapshot(next));
+      if (sessionId) {
+        if (typeof root.Native.commitWorkout !== "function") fail("storage_write", "The native workout commit bridge is missing.");
+        const snapshot = root.Native.emailBackupEnabled() ? JSON.stringify(root.ForgeTargetBackup.create(next)) : "";
         checked(root.Native.commitWorkout(raw, original, sessionId, snapshot));
       } else checked(root.Native.saveState(raw, original));
     } else {
@@ -1658,8 +1656,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     A.dialog(
       "email-backups",
       "Email backups",
-      '<p class="intro">After a workout is saved, Forge can email your manually configured targets through your own Google Apps Script. History and automatic targets are not sent.</p><div class="form-grid"><label class="check-label span-two"><input id="email-enabled" type="checkbox" '.concat(s.enabled ? "checked" : "", '>Enable automatic email after workout commits</label><label class="span-two"><span class="field-label">Recipient email</span><input id="email-recipient" type="email" maxlength="254" value="').concat(h(s.email), '"></label><label class="span-two"><span class="field-label">Apps Script web-app URL (ends in /exec)</span><input id="email-url" type="url" value="').concat(h(s.url), '"></label><label class="span-two"><span class="field-label">Shared token</span><input id="email-token" type="password" maxlength="160" autocomplete="off" placeholder="').concat(s.hasToken ? "Saved · leave blank to keep" : "32+ random characters", '"></label><label class="check-label span-two"><input type="checkbox" id="email-clear-token">Clear the token (disable automatic backups first)</label></div><p class="form-hint">Save the settings before testing or sending. A queued item stays on this device until the script confirms receipt.</p><div class="notice info">Pending: ').concat(s.pending || 0, " · Failed attempts: ").concat(s.failed || 0, "<br>Last backup accepted: ").concat(time(s.lastSuccess), "<br>Last test accepted: ").concat(time(s.lastTest)).concat(s.lastError ? "<br>Last error: " + h(s.lastError) : "").concat(s.disabledPending ? "<br>Some queued workout backups are paused while automatic backups are disabled." : "").concat(s.differentDestination ? "<br>Backups for a previous URL or recipient are paused, not deleted." : "", "</div>"),
-      '<button class="btn ghost" data-action="email-refresh">Refresh status</button><button class="btn ghost" data-action="email-retry">Retry</button><button class="btn ghost" data-action="email-test">Test Email</button><button class="btn ghost" data-action="email-send">Send Backup Now</button><button class="btn primary" data-action="email-save">Save settings</button>'
+      '<p class="intro">After a workout is saved, Forge can email a target-only snapshot through your own Google Apps Script. Workout history is not sent.</p><div class="form-grid"><label class="check-label span-two"><input id="email-enabled" type="checkbox" '.concat(s.enabled ? "checked" : "", '>Enable automatic email after workout commits</label><label class="span-two"><span class="field-label">Recipient email</span><input id="email-recipient" type="email" maxlength="254" value="').concat(h(s.email), '"></label><label class="span-two"><span class="field-label">Apps Script web-app URL (ends in /exec)</span><input id="email-url" type="url" value="').concat(h(s.url), '"></label><label class="span-two"><span class="field-label">Shared token</span><input id="email-token" type="password" maxlength="160" autocomplete="off" placeholder="').concat(s.hasToken ? "Saved · leave blank to keep" : "32+ random characters", '"></label><label class="check-label span-two"><input type="checkbox" id="email-clear-token">Clear the token (disable automatic backups first)</label></div><p class="form-hint">Save the settings before testing or sending. A queued item stays on this device until the script confirms receipt.</p><div class="notice info">Pending: ').concat(s.pending || 0, " · Failed attempts: ").concat(s.failed || 0, "<br>Last backup accepted by MailApp: ").concat(time(s.lastSuccess), "<br>Last test accepted by MailApp: ").concat(time(s.lastTest)).concat(s.needsReview ? "<br>Manual reconciliation required: " + s.needsReview + " retained backup(s). Use Check relay status; Forge will not resend them." : "").concat(s.scheduleRefused ? "<br>Android refused scheduling. Your queue is retained; retry or open Forge again." : "").concat(s.lastError ? "<br>Last error: " + h(s.lastError) : "").concat(s.disabledPending ? "<br>Some queued workout backups are paused while automatic backups are disabled." : "").concat(s.differentDestination ? "<br>Backups for a previous URL or recipient are paused, not deleted." : "", "</div>"),
+      '<button class="btn ghost" data-action="email-refresh">Refresh status</button><button class="btn ghost" data-action="email-retry">Retry</button><button class="btn ghost" data-action="email-check">Check relay status</button><button class="btn ghost" data-action="email-test">Test Email</button><button class="btn ghost" data-action="email-send">Send Backup Now</button><button class="btn primary" data-action="email-save">Save settings</button>'
     );
   };
   A.openArchives = () => {
@@ -1736,7 +1734,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
 })(window);
 (function(root) {
   "use strict";
-  var _a;
+  var _c;
   const A = root.ForgeApp, E = A.E, h = A.escape, I = A.icon;
   const $ = (id) => document.getElementById(id);
   const background = (fn) => (...args) => {
@@ -1756,8 +1754,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   };
   let audio, wakeLock, requestingWake = false;
   const wantsScreenAwake = () => {
-    var _a2;
-    return !!(((_a2 = A.s()) == null ? void 0 : _a2.session) && A.s().settings.keepAwake);
+    var _a;
+    return !!(((_a = A.s()) == null ? void 0 : _a.session) && A.s().settings.keepAwake);
   };
   A.screenAwake = async () => {
     const keep = wantsScreenAwake();
@@ -1818,8 +1816,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   };
   A.scheduleTimer = () => {
-    var _a2;
-    const s = A.s(), timer = (_a2 = s.session) == null ? void 0 : _a2.timer;
+    var _a;
+    const s = A.s(), timer = (_a = s.session) == null ? void 0 : _a.timer;
     if (!timer) return;
     const task = s.session.queue[0];
     const label = task ? E.ex(s, task.exerciseId).name + " · " + A.load(E.ex(s, task.exerciseId), task.weight, task.reps) : "Last set complete · confirm and COMMIT";
@@ -1827,13 +1825,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     else enableAudio();
   };
   A.cancelTimer = () => {
-    var _a2;
+    var _a;
     if (A.Store.native) root.Native.cancelTimer("rest");
-    if ((_a2 = A.s()) == null ? void 0 : _a2.session) A.s().session.timer = null;
+    if ((_a = A.s()) == null ? void 0 : _a.session) A.s().session.timer = null;
   };
   A.scheduleWorkTimer = () => {
-    var _a2;
-    const s = A.s(), timer = (_a2 = s.session) == null ? void 0 : _a2.workTimer;
+    var _a;
+    const s = A.s(), timer = (_a = s.session) == null ? void 0 : _a.workTimer;
     if (!timer) return;
     const e = E.ex(s, timer.exerciseId);
     const label = (e ? e.name + " · " : "") + "hold " + A.time(timer.total);
@@ -1841,15 +1839,15 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     else enableAudio();
   };
   A.cancelWorkTimer = () => {
-    var _a2;
+    var _a;
     if (A.Store.native) root.Native.cancelTimer("work");
-    if ((_a2 = A.s()) == null ? void 0 : _a2.session) A.s().session.workTimer = null;
+    if ((_a = A.s()) == null ? void 0 : _a.session) A.s().session.workTimer = null;
   };
   const workElapsed = (timer) => Math.max(0, Math.min(timer.total, Math.round((Math.min(Date.now(), timer.deadline) - (timer.deadline - timer.total * 1e3)) / 1e3)));
   A.finishWorkTimer = (options) => {
-    var _a2;
+    var _a;
     const s = A.s();
-    if (!((_a2 = s.session) == null ? void 0 : _a2.workTimer)) return null;
+    if (!((_a = s.session) == null ? void 0 : _a.workTimer)) return null;
     const result = E.finishWork(s, options || {});
     if (!result) {
       return null;
@@ -1860,9 +1858,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     A.render();
     return result;
   };
-  A.captureLog = (strict = false) => {
-    var _a2, _b;
-    const sess = (_a2 = A.s()) == null ? void 0 : _a2.session, rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
+  A.captureLog = (strict = false, sess = ((_a) => (_a = A.s()) == null ? void 0 : _a.session)()) => {
+    var _a2;
+    const rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
     if (!rec || !$("log-reps")) return;
     if (strict) {
       rec.reps = n("log-reps", 0, 3600, true);
@@ -1872,7 +1870,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       if (Number.isInteger(rr) && rr >= 0 && rr <= 3600) rec.reps = rr;
       if (Number.isFinite(ww) && ww >= 0 && ww <= 1e3) rec.weight = ww;
     }
-    rec.note = ((_b = $("log-note")) == null ? void 0 : _b.value.slice(0, 2e3)) || "";
+    rec.note = ((_a2 = $("log-note")) == null ? void 0 : _a2.value.slice(0, 2e3)) || "";
     if ($("log-failed")) rec.failed = $("log-failed").checked;
   };
   A.buildPlan = () => {
@@ -1891,24 +1889,24 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (A.Store.native) root.Native.setReminders(JSON.stringify(A.s().settings.reminders));
   };
   const refreshActiveTimer = () => {
-    var _a2;
-    if ((_a2 = A.s().session) == null ? void 0 : _a2.timer) A.scheduleTimer();
+    var _a;
+    if ((_a = A.s().session) == null ? void 0 : _a.timer) A.scheduleTimer();
   };
-  const confirmPending = () => {
-    var _a2;
-    const sess = (_a2 = A.s()) == null ? void 0 : _a2.session, rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
+  const confirmPending = (sess = ((_b) => (_b = A.s()) == null ? void 0 : _b.session)()) => {
+    const rec = sess == null ? void 0 : sess.records.find((r) => r.id === sess.pendingLogId);
     if (!rec) return;
-    A.captureLog(true);
+    A.captureLog(true, sess);
     rec.confirmed = true;
     rec.failed = rec.failed || !rec.warmup && rec.reps < rec.min;
     sess.pendingLogId = null;
   };
   const commitActual = () => {
-    const sess = A.s().session;
-    if (!sess) return;
-    confirmPending();
+    var _a;
+    if (!((_a = A.s()) == null ? void 0 : _a.session)) return;
+    const staged = E.clone(A.s()), sess = staged.session;
+    confirmPending(sess);
     if ($("finish-note")) sess.note = $("finish-note").value.slice(0, 5e3);
-    const staged = E.clone(A.s()), done = E.finishSession(staged);
+    const done = E.finishSession(staged);
     A.Store.save(staged, done.id);
     A.cancelTimer();
     A.cancelWorkTimer();
@@ -1966,7 +1964,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     t.reps = reps;
   };
   const afterRestore = (restored) => {
-    var _a2, _b, _c, _d;
+    var _a, _b, _c2, _d;
     A.ui.planned = null;
     A.ui.lastCommitted = null;
     A.ui.reviewed = false;
@@ -1979,8 +1977,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         root.Native.cancelTimer("work");
       }
       syncReminders();
-      if (((_b = (_a2 = restored.session) == null ? void 0 : _a2.timer) == null ? void 0 : _b.deadline) > Date.now()) A.scheduleTimer();
-      if (((_d = (_c = restored.session) == null ? void 0 : _c.workTimer) == null ? void 0 : _d.deadline) > Date.now()) A.scheduleWorkTimer();
+      if (((_b = (_a = restored.session) == null ? void 0 : _a.timer) == null ? void 0 : _b.deadline) > Date.now()) A.scheduleTimer();
+      if (((_d = (_c2 = restored.session) == null ? void 0 : _c2.workTimer) == null ? void 0 : _d.deadline) > Date.now()) A.scheduleWorkTimer();
       A.screenAwake();
     } catch (e) {
       return false;
@@ -2036,9 +2034,14 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     },
     "email-send": () => {
       A.Store.save();
-      emailResult(root.Native.queueEmailBackup("manual", JSON.stringify(root.ForgeTargetBackup.legacySnapshot(A.s()))));
+      emailResult(root.Native.queueEmailBackup("manual", JSON.stringify(root.ForgeTargetBackup.create(A.s()))));
       A.openEmailBackups();
       A.toast("Target backup queued.");
+    },
+    "email-check": () => {
+      emailResult(root.Native.checkEmailBackups());
+      A.openEmailBackups();
+      A.toast("Relay status check requested. No uncertain backup will be resent.");
     },
     "email-retry": () => {
       emailResult(root.Native.retryEmailBackups());
@@ -2046,10 +2049,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.toast("Retry scheduled.");
     },
     "restore-targets-confirm": () => {
-      var _a2;
+      var _a;
       if (A.Store.error || !A.s() || A.s().session) throw new Error("Restore requires an unlocked workspace without an active workout.");
       const { text, revision } = A.ui.modal.data;
-      const merged = root.ForgeTargetBackup.merge(A.s(), text, { resetDefaults: ((_a2 = $("target-reset-defaults")) == null ? void 0 : _a2.checked) === true });
+      const merged = root.ForgeTargetBackup.merge(A.s(), text, { resetDefaults: ((_a = $("target-reset-defaults")) == null ? void 0 : _a.checked) === true });
       if (!merged.changed) {
         A.toast("No targets changed.");
         A.close();
@@ -2074,6 +2077,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     "recover-previous": () => A.openRecovery(),
     "recover-confirm": () => restore(A.ui.modal.data.text, "previous", A.ui.modal.data.preview),
     "raw-workspace": (d) => {
+      if (A.Store.native) {
+        root.Native.exportRawWorkspace(d.row);
+        return;
+      }
       const text = A.Store.readRaw(d.row);
       if (text === null) {
         A.toast("No saved " + d.row + " workspace was found.");
@@ -2082,8 +2089,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       exportText(text, "forge-raw-" + d.row + "-" + E.localDate() + ".json");
     },
     "close-modal": () => {
-      var _a2;
-      if (((_a2 = A.ui.modal) == null ? void 0 : _a2.type) === "review") A.ui.reviewed = true;
+      var _a;
+      if (((_a = A.ui.modal) == null ? void 0 : _a.type) === "review") A.ui.reviewed = true;
       A.close();
     },
     "preview-info": () => A.previewInfo(),
@@ -2289,8 +2296,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.toast(result.exercise.name + " · hold timer started for " + result.total + " seconds.", 2600);
     },
     "work-finish": () => {
-      var _a2;
-      const s = A.s(), timer = (_a2 = s.session) == null ? void 0 : _a2.workTimer;
+      var _a;
+      const s = A.s(), timer = (_a = s.session) == null ? void 0 : _a.workTimer;
       if (!timer) return;
       const result = A.finishWorkTimer({ elapsed: workElapsed(timer) });
       if (!result) {
@@ -2300,9 +2307,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.toast("Hold ended after " + result.seconds + " seconds" + (result.early ? " (early)" : "") + ". Edit the seconds if needed, then confirm.", 5e3);
     },
     "work-cancel": () => {
-      var _a2;
+      var _a;
       const s = A.s();
-      if (!((_a2 = s.session) == null ? void 0 : _a2.workTimer)) return;
+      if (!((_a = s.session) == null ? void 0 : _a.workTimer)) return;
       A.cancelWorkTimer();
       A.save();
       A.render();
@@ -2324,8 +2331,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.render();
     },
     "timer-adjust": (d) => {
-      var _a2;
-      const t = (_a2 = A.s().session) == null ? void 0 : _a2.timer;
+      var _a;
+      const t = (_a = A.s().session) == null ? void 0 : _a.timer;
       if (!t) return;
       A.captureLog();
       const delta = Number(d.delta);
@@ -2342,8 +2349,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.render();
     },
     "undo": () => {
-      var _a2;
-      if (!((_a2 = A.s().session) == null ? void 0 : _a2.records.length)) return;
+      var _a;
+      if (!((_a = A.s().session) == null ? void 0 : _a.records.length)) return;
       A.cancelTimer();
       E.undoSet(A.s());
       A.save();
@@ -2351,8 +2358,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.toast("Last set undone. No history or progression penalty.");
     },
     "unavailable": (d) => {
-      var _a2;
-      if ((_a2 = A.s().session) == null ? void 0 : _a2.pendingLogId) {
+      var _a;
+      if ((_a = A.s().session) == null ? void 0 : _a.pendingLogId) {
         A.toast("Confirm the set you just finished first.");
         return;
       }
@@ -2368,8 +2375,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       if (result.needsWeight) A.openStarts([result.exercise.id], "substitute", result.entry.id);
     },
     "skip-exercise": (d) => {
-      var _a2;
-      if ((_a2 = A.s().session) == null ? void 0 : _a2.pendingLogId) {
+      var _a;
+      if ((_a = A.s().session) == null ? void 0 : _a.pendingLogId) {
         A.toast("Confirm your previous set first.");
         return;
       }
@@ -2397,8 +2404,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     },
     "discard-session": () => A.confirm("Discard this workout?", "Completed sets in this active session will be removed. Your saved history and accepted targets are not changed.", "discard-session-actual", "Discard workout"),
     "commit": () => {
-      var _a2;
-      if ((_a2 = A.s().session) == null ? void 0 : _a2.queue.length) {
+      var _a;
+      if ((_a = A.s().session) == null ? void 0 : _a.queue.length) {
         actions["end-early"]();
         return;
       }
@@ -2407,9 +2414,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     "target-edit": (d) => A.openTarget(d.id),
     "suggestion-edit": (d) => A.openTarget(d.id, true),
     "save-target": () => {
-      var _a2, _b, _c, _d;
+      var _a, _b, _c2, _d;
       const s = A.s(), e = E.ex(s, A.ui.modal.data.id);
-      const weight = (_b = (_a2 = $("target-weight")) == null ? void 0 : _a2.value.trim()) != null ? _b : "", reps = (_d = (_c = $("target-reps")) == null ? void 0 : _c.value.trim()) != null ? _d : "";
+      const weight = (_b = (_a = $("target-weight")) == null ? void 0 : _a.value.trim()) != null ? _b : "", reps = (_d = (_c2 = $("target-reps")) == null ? void 0 : _c2.value.trim()) != null ? _d : "";
       if (weight === "" || reps === "") throw new Error("Enter both a weight and a " + (e.type === "timed" ? "duration in seconds" : "rep target") + ".");
       const result = E.setTarget(s, e, Number(weight), Number(reps));
       if (result.error) throw new Error(result.error);
@@ -2733,7 +2740,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   });
   document.addEventListener("change", (event) => {
-    var _a2;
+    var _a;
     const el = event.target, s = A.s();
     if (A.Store.error && el.id !== "backup-file") return;
     try {
@@ -2780,10 +2787,19 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         A.save();
       }
       if (el.id === "edit-type" && el.value === "bodyweight") $("edit-equipment").value = "bodyweight";
-      if (el.id === "backup-file" && ((_a2 = el.files) == null ? void 0 : _a2.length)) {
+      if (el.id === "backup-file" && ((_a = el.files) == null ? void 0 : _a.length)) {
         const file = el.files[0];
         if (file.size > 64 * 1024 * 1024) throw new Error("Backup exceeds the 64 MB limit.");
-        file.text().then(A.importData).catch((e) => A.toast(e.message));
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            A.importData(new TextDecoder("utf-8", { fatal: true }).decode(reader.result));
+          } catch (e) {
+            A.toast("Backup is not valid UTF-8.");
+          }
+        };
+        reader.onerror = () => A.toast("The backup file could not be read.");
+        reader.readAsArrayBuffer(file);
         el.value = "";
       }
     } catch (e) {
@@ -2791,7 +2807,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   });
   document.addEventListener("input", background((event) => {
-    var _a2, _b, _c;
+    var _a, _b, _c2;
     if (A.Store.error) return;
     const el = event.target;
     if (el.classList.contains("start-weight")) delete el.dataset.initial;
@@ -2799,14 +2815,14 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       const caret = el.selectionStart;
       A.ui.search = el.value;
       A.render();
-      (_a2 = $("exercise-search")) == null ? void 0 : _a2.focus();
+      (_a = $("exercise-search")) == null ? void 0 : _a.focus();
       (_b = $("exercise-search")) == null ? void 0 : _b.setSelectionRange(caret, caret);
     }
     if (["log-reps", "log-weight", "log-note", "log-failed"].includes(el.id)) {
       A.captureLog();
       A.save();
     }
-    if (el.id === "finish-note" && ((_c = A.s()) == null ? void 0 : _c.session)) {
+    if (el.id === "finish-note" && ((_c2 = A.s()) == null ? void 0 : _c2.session)) {
       A.s().session.note = el.value.slice(0, 5e3);
       A.save();
     }
@@ -2830,18 +2846,18 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   });
   const expire = () => {
-    var _a2, _b, _c;
-    if (!((_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer)) return;
+    var _a, _b, _c2;
+    if (!((_b = (_a = A.s()) == null ? void 0 : _a.session) == null ? void 0 : _b.timer)) return;
     A.captureLog();
     A.s().session.timer = null;
     A.save();
     if (!A.Store.native) A.alert();
     A.render();
-    A.toast(((_c = A.s()) == null ? void 0 : _c.session.queue.length) ? "Rest complete. Your next set is ready." : "Final rest complete. Confirm and COMMIT.", 2200);
+    A.toast(((_c2 = A.s()) == null ? void 0 : _c2.session.queue.length) ? "Rest complete. Your next set is ready." : "Final rest complete. Confirm and COMMIT.", 2200);
   };
   const expireWork = (complete) => {
-    var _a2;
-    const s = A.s(), timer = (_a2 = s == null ? void 0 : s.session) == null ? void 0 : _a2.workTimer;
+    var _a;
+    const s = A.s(), timer = (_a = s == null ? void 0 : s.session) == null ? void 0 : _a.workTimer;
     if (!timer) return false;
     const result = E.finishWork(s, complete ? { elapsed: timer.total, at: Date.now() } : { at: Date.now() });
     if (!result) return false;
@@ -2854,8 +2870,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     return true;
   };
   setInterval(background(() => {
-    var _a2;
-    const session = (_a2 = A.s()) == null ? void 0 : _a2.session;
+    var _a;
+    const session = (_a = A.s()) == null ? void 0 : _a.session;
     if (!session) return;
     const work = session.workTimer;
     if (work) {
@@ -2874,11 +2890,11 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (timer.deadline <= Date.now()) expire();
   }), 250);
   A.syncNativeTimer = (text = null) => {
-    var _a2, _b;
+    var _a, _b;
     if (A.Store.error || !A.Store.native || !root.Native.timerState) return;
     try {
       const status = JSON.parse(text || root.Native.timerState()), s = A.s();
-      const t = (_a2 = s.session) == null ? void 0 : _a2.timer;
+      const t = (_a = s.session) == null ? void 0 : _a.timer;
       if (t && (Number(status.cancelled) === t.deadline || Number(status.delivered) === t.deadline)) {
         A.captureLog();
         s.session.timer = null;
@@ -2898,13 +2914,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   };
   root.onNativeTimerState = (text) => A.syncNativeTimer(text);
   root.onNativeTimerFinished = background((deadline) => {
-    var _a2, _b;
-    const t = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer;
+    var _a, _b;
+    const t = (_b = (_a = A.s()) == null ? void 0 : _a.session) == null ? void 0 : _b.timer;
     if (t && Math.abs(t.deadline - Number(deadline)) < 500) expire();
   });
   root.onNativeTimerCancelled = background((deadline) => {
-    var _a2, _b;
-    const t = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer;
+    var _a, _b;
+    const t = (_b = (_a = A.s()) == null ? void 0 : _a.session) == null ? void 0 : _b.timer;
     if (t && Math.abs(t.deadline - Number(deadline)) < 500) {
       A.captureLog();
       A.s().session.timer = null;
@@ -2913,13 +2929,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     }
   });
   root.onNativeWorkFinished = background((deadline) => {
-    var _a2, _b;
-    const w = (_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.workTimer;
+    var _a, _b;
+    const w = (_b = (_a = A.s()) == null ? void 0 : _a.session) == null ? void 0 : _b.workTimer;
     if (w && Math.abs(w.deadline - Number(deadline)) < 500) expireWork(true);
   });
   root.onNativeWorkCancelled = background((deadline) => {
-    var _a2;
-    const s = A.s(), w = (_a2 = s == null ? void 0 : s.session) == null ? void 0 : _a2.workTimer;
+    var _a;
+    const s = A.s(), w = (_a = s == null ? void 0 : s.session) == null ? void 0 : _a.workTimer;
     if (w && Math.abs(w.deadline - Number(deadline)) < 500) {
       s.session.workTimer = null;
       A.save();
@@ -2937,13 +2953,13 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     A.syncNativeTimer();
   };
   root.onNativeBack = () => {
-    var _a2, _b;
+    var _a, _b;
     if (A.ui.modal) {
       A.close();
       return true;
     }
     if (A.Store.error) return false;
-    if (A.ui.route !== "today" && !((_a2 = A.s()) == null ? void 0 : _a2.session)) {
+    if (A.ui.route !== "today" && !((_a = A.s()) == null ? void 0 : _a.session)) {
       A.navigate("today");
       return true;
     }
@@ -2954,11 +2970,11 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     return false;
   };
   document.addEventListener("visibilitychange", background(() => {
-    var _a2, _b, _c;
+    var _a, _b, _c2;
     if (A.Store.error) return;
     if (document.visibilityState === "visible") {
       A.screenAwake();
-      if (((_b = (_a2 = A.s()) == null ? void 0 : _a2.session) == null ? void 0 : _b.timer) && ((_c = A.s()) == null ? void 0 : _c.session.timer.deadline) <= Date.now()) expire();
+      if (((_b = (_a = A.s()) == null ? void 0 : _a.session) == null ? void 0 : _b.timer) && ((_c2 = A.s()) == null ? void 0 : _c2.session.timer.deadline) <= Date.now()) expire();
     } else {
       A.captureLog();
       A.save();
@@ -2975,7 +2991,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       else A.scheduleTimer();
     }
     let workResumed = false;
-    const pendingWork = (_a = A.s().session) == null ? void 0 : _a.workTimer;
+    const pendingWork = (_c = A.s().session) == null ? void 0 : _c.workTimer;
     if (pendingWork) {
       if (pendingWork.deadline <= Date.now()) workResumed = expireWork(pendingWork.deadline < Date.now() - 2e3);
       else A.scheduleWorkTimer();

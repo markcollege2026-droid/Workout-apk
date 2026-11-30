@@ -80,8 +80,12 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
             String large = "{\"version\":2,\"unknown\":\""+new String(payload)+"\"}";
             db.persist(large, migrated, null, false);
             check(large.equals(db.row(1).getString("state")), "a valid large workspace did not survive CursorWindow chunking");
-            check(sql.getVersion()==1,"restore must not change SQLite schema version");
+            check(sql.getVersion()==2,"restore must not change SQLite schema version");
             checkEmailQueue(activity,db,sql,fixture,large);
+            checkInvalidBytes(db,db.getWritableDatabase());
+            checkUpgrade(activity,false);
+            checkUpgrade(activity,true);
+            checkUnexpectedVersion(activity);
         } finally {
             activity.deleteDatabase(fixture);
             runOnMainSync(activity::finish);
@@ -101,8 +105,18 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
                 throw new AssertionError("stale workout commit was accepted");
             } catch(IllegalStateException expected) { }
             check(EmailBackups.status(sql,c).getInt("pending")==0,"failed workout created an email event");
+            sql.execSQL("CREATE TRIGGER reject_event BEFORE INSERT ON email_backup_outbox BEGIN SELECT RAISE(ABORT,'fixture'); END");
+            try{db.persist(committed,original,null,false,event);throw new AssertionError("queued write failure was ignored");}
+            catch(SQLiteException expected){ }
+            sql.execSQL("DROP TRIGGER reject_event");
+            check(original.equals(db.row(1).getString("state"))&&EmailBackups.status(sql,c).getInt("pending")==0,"outbox failure did not roll back workout");
             db.persist(committed,original,null,false,event);
             EmailBackups.enqueue(sql,event);
+            EmailBackups.Event conflict=EmailBackups.Event.create(c,"session","fixture", "different");
+            try{db.persist(original,committed,null,false,conflict);throw new AssertionError("different duplicate event accepted");}
+            catch(IllegalStateException expected){ }
+            check(committed.equals(db.row(1).getString("state")),"identity conflict changed workspace");
+            checkTransport(event,c.token);
             check(EmailBackups.status(sql,c).getInt("pending")==1,"one session did not produce exactly one pending event");
             db.close();
             try (MainActivity.WorkspaceDatabase reopened=new MainActivity.WorkspaceDatabase(activity,fixture)) {
@@ -123,10 +137,90 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
                 check(EmailBackups.status(disk,c).getInt("pending")==0,"acknowledged or duplicate event remained pending");
                 check(EmailBackups.status(disk,c).getLong("lastSuccess")==now,"acknowledgement timestamp was not persisted");
                 try(Cursor r=disk.rawQuery("SELECT payload FROM "+EmailBackups.TABLE+" WHERE id=?",new String[]{event.id})){
-                    check(r.moveToFirst()&&r.isNull(0),"confirmed snapshot was not removed from the queue");
+                        check(r.moveToFirst()&&r.isNull(0),"confirmed snapshot was not removed from the queue");
                 }
+                for(int i=0;i<31;i++)EmailBackups.enqueue(disk,EmailBackups.Event.create(c,"session","pending-"+i,event.payload));
+                check(EmailBackups.status(disk,c).getInt("pending")==31,"a pending snapshot was evicted");
+                EmailBackups.Event first=EmailBackups.next(disk,c,now+1);
+                EmailBackups.retryLater(disk,first,"uncertain",now+1);
+                check(EmailBackups.status(disk,c).getInt("needsReview")==1,"uncertain event not visible");
+                check(!first.id.equals(EmailBackups.next(disk,c,now+1000).id),"uncertain event blocked the queue");
+                EmailBackups.checkRelay(disk,c);
+                try(Cursor r=disk.rawQuery("SELECT payload,check_requested FROM email_backup_outbox WHERE id=?",new String[]{first.id})){
+                    check(r.moveToFirst()&&first.payload.equals(r.getString(0))&&r.getInt(1)==1,"explicit check lost payload or was not persisted");
+                }
+                EmailBackups.prefs(activity).edit().putString("token","z0123456789012345678901234567890z").commit();
+                EmailBackups.Config rotated=new EmailBackups.Config(activity);
+                check(EmailBackups.Event.create(rotated,"session","fixture",event.payload).id.equals(event.id),"token rotation changed event identity");
+                EmailBackups.prefs(activity).edit().putString("email","other@example.com").commit();
+                EmailBackups.Config different=new EmailBackups.Config(activity);
+                check(EmailBackups.next(disk,different,now+1000)==null&&EmailBackups.status(disk,different).getInt("differentDestination")==31,"destination change rerouted existing data");
             }
         } finally { EmailBackups.prefs(activity).edit().clear().commit(); }
+    }
+
+    private void checkTransport(EmailBackups.Event event,String token) throws Exception {
+        String allowed="https://script.googleusercontent.com/macros/echo?user_content_key=fixture&lib=fixture";
+        String ack=new org.json.JSONObject().put("type","forge-relay-v2").put("id",event.id).put("digest",event.digest).put("state","accepted").toString();
+        int[] calls={0};
+        String result=EmailBackupJob.deliver(event,token,(url,method,body)->{
+            if(calls[0]++==0){
+                check("POST".equals(method)&&url.toString().equals(event.url),"wrong initial request");
+                org.json.JSONObject request=new org.json.JSONObject(new String(body,java.nio.charset.StandardCharsets.UTF_8));
+                check(token.equals(request.getString("token"))&&event.payload.equals(request.getString("snapshot")),"initial request changed snapshot");
+                return new EmailBackupJob.Reply(302,allowed,null);
+            }
+            check("GET".equals(method)&&url.toString().equals(allowed)&&body==null,"credentials/body sent on redirect");
+            return new EmailBackupJob.Reply(200,null,ack);
+        });
+        check(result==null&&calls[0]==2,"matching typed acknowledgement rejected");
+        for(String redirect:new String[]{"https://elsewhere.invalid/macros/echo","http://script.googleusercontent.com/macros/echo",
+                "https://user@script.googleusercontent.com/macros/echo","https://script.googleusercontent.com:443/macros/echo",
+                "https://script.googleusercontent.com/macros/other","https://script.googleusercontent.com/macros/echo#fragment"}){
+            calls[0]=0;
+            check("unexpected_redirect".equals(EmailBackupJob.deliver(event,token,(url,method,body)->{calls[0]++;return new EmailBackupJob.Reply(303,redirect,null);}))&&calls[0]==1,"forbidden URL reached transport");
+        }
+        for(int code:new int[]{307,308}){
+            calls[0]=0;
+            check("unexpected_redirect".equals(EmailBackupJob.deliver(event,token,(url,method,body)->{calls[0]++;return new EmailBackupJob.Reply(code,allowed,null);}))&&calls[0]==1,"redirect replay was not blocked");
+        }
+        for(String bad:new String[]{"{\"ok\":true}",ack+"null",ack.replace(event.digest,"0"),ack.replace(event.id,"wrong"),ack.replace("}",",\"state\":\"accepted\"}"),new String(new char[9000])})
+            check("invalid_response".equals(EmailBackupJob.acknowledgement(event,bad)),"malformed or mismatched acknowledgement accepted");
+        calls[0]=0;
+        check("unexpected_redirect".equals(EmailBackupJob.deliver(event,token,(url,method,body)->{calls[0]++;return new EmailBackupJob.Reply(302,allowed,null);}))&&calls[0]==2,"extra response hop was allowed");
+    }
+    private void checkInvalidBytes(MainActivity.WorkspaceDatabase db,SQLiteDatabase sql) throws Exception {
+        sql.execSQL("UPDATE workspace SET state=CAST(x'610062' AS TEXT) WHERE id=1");
+        check("a\0b".equals(db.row(1).getString("state")),"NUL byte was truncated");
+        sql.execSQL("UPDATE workspace SET state=CAST(x'61ff62' AS TEXT) WHERE id=1");
+        try{db.readWorkspace();throw new AssertionError("invalid UTF-8 looked readable");}catch(java.nio.charset.CharacterCodingException expected){ }
+        check(Arrays.equals(db.workspaceBytes(1),new byte[]{97,(byte)255,98}),"invalid UTF-8 could not be exported byte-for-byte");
+    }
+    private void checkUpgrade(MainActivity activity,boolean withOutbox) throws Exception {
+        String name="forge-upgrade-fixture-"+withOutbox+".sqlite";
+        activity.deleteDatabase(name);
+        try{
+            UpgradeFixtureTest.prepare(activity,name,withOutbox);
+            try(MainActivity.WorkspaceDatabase helper=new MainActivity.WorkspaceDatabase(activity,name)){
+                SQLiteDatabase db=helper.getWritableDatabase();
+                check(db.getVersion()==2,"supported v1 database was not upgraded");
+                UpgradeFixtureTest.verify(activity,name,db,withOutbox);
+                check(helper.row(2).getLong("modified")==202,"row 2 timestamp was not preserved");
+            }
+        }finally{activity.deleteDatabase(name);}
+    }
+    private void checkUnexpectedVersion(MainActivity activity){
+        String name="forge-future-fixture.sqlite";
+        activity.deleteDatabase(name);
+        try{
+            try(SQLiteDatabase original=activity.openOrCreateDatabase(name,0,null)){original.execSQL("CREATE TABLE sentinel (value TEXT)");original.execSQL("INSERT INTO sentinel VALUES ('original')");original.setVersion(99);}
+            try(MainActivity.WorkspaceDatabase helper=new MainActivity.WorkspaceDatabase(activity,name)){
+                try{helper.getWritableDatabase();throw new AssertionError("future schema opened for writes");}catch(SQLiteException expected){ }
+            }
+            try(SQLiteDatabase original=activity.openOrCreateDatabase(name,0,null);Cursor c=original.rawQuery("SELECT value FROM sentinel",null)){
+                check(original.getVersion()==99&&c.moveToFirst()&&"original".equals(c.getString(0)),"future schema was changed");
+            }
+        }finally{activity.deleteDatabase(name);}
     }
 
 }

@@ -564,7 +564,7 @@ test('a stale or failed native restore does not report success or change the in-
 test('the workout UI sends one snapshot with a successful persistent commit and retains the session after a failed commit',()=>{
   const commits=[];
   let fail=true;
-  const native=nativeBridge({commitWorkout:(workspace,previous,id,snapshot)=>{
+  const native=nativeBridge({emailBackupEnabled:()=>true,commitWorkout:(workspace,previous,id,snapshot)=>{
     if(fail)return 'Could not persist the workout';
     commits.push({workspace:JSON.parse(workspace),previous,id,snapshot:JSON.parse(snapshot)});
     return 'ok';
@@ -587,9 +587,10 @@ test('the workout UI sends one snapshot with a successful persistent commit and 
     assert.equal(commits.length,1);
     assert.equal(commits[0].id,id);
     assert.equal(commits[0].workspace.sessions[0].id,id);
-    assert.equal(commits[0].snapshot.targets.length,1);
-    assert.equal(commits[0].snapshot.targets[0].exerciseId,'bench-press');
-    assert.equal(commits[0].snapshot.targets[0].weight,commits[0].workspace.targets['bench-press'].weight);
+    assert.equal(commits[0].snapshot.version,2);
+    const bench=commits[0].snapshot.targets.find(t=>t.exerciseId==='bench-press');
+    assert.equal(bench.mode,'manual');
+    assert.equal(bench.weight,commits[0].workspace.targets['bench-press'].weight);
   }finally{shut(app);}
 });
 

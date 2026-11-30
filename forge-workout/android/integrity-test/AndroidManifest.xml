@@ -2,4 +2,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.forge.workout.integritytest">
     <application android:label="Forge Workspace Integrity Test" />
     <instrumentation android:name="app.forge.workout.WorkspaceIntegrityTest" android:targetPackage="app.forge.workout" />
+    <instrumentation android:name="app.forge.workout.UpgradeFixtureTest" android:targetPackage="app.forge.workout" />
 </manifest>

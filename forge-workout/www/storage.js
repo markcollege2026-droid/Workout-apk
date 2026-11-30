@@ -107,8 +107,9 @@ const persist=function(candidate,sessionId){
   E.validate(candidate);
   const next={...candidate,updatedAt:Date.now()},raw=JSON.stringify(next);
   if(native){
-    if(sessionId&&root.Native.commitWorkout){
-      const snapshot=JSON.stringify(root.ForgeTargetBackup.legacySnapshot(next));
+    if(sessionId){
+      if(typeof root.Native.commitWorkout!=='function')fail('storage_write','The native workout commit bridge is missing.');
+      const snapshot=root.Native.emailBackupEnabled()?JSON.stringify(root.ForgeTargetBackup.create(next)):'';
       checked(root.Native.commitWorkout(raw,original,sessionId,snapshot));
     }else checked(root.Native.saveState(raw,original));
   }
