@@ -103,9 +103,11 @@ A.importData=text=>{
     try{doc=JSON.parse(text);}catch(e){/* Full workspace decoder reports parse failures. */}
     if(doc?.format===root.ForgeTargetBackup.format){
       if(A.Store.error)throw new Error('Restore a full workspace first. A target-only backup cannot replace an unreadable workspace.');
-      const preview=root.ForgeTargetBackup.merge(A.s(),doc);
-      if(!preview.matched)throw new Error('This backup contains no manual targets for exercises in your workspace.');
-      A.dialog('restore-targets','Restore manual targets?',`<p>${preview.matched} matching manual target(s) will be replaced. ${preview.skipped} unknown exercise(s) will be skipped. History, settings, and other targets will not change.</p><p>Forge saves a safety copy first.</p>`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-targets-confirm">Restore targets</button>`,{doc});
+      // Validate the original text before preview (including duplicate JSON fields).
+      const preview=root.ForgeTargetBackup.merge(A.s(),text), revision=A.Store.captureRestore();
+      const counts=`${preview.matched} matched · ${preview.changed} changed · ${preview.unchanged} unchanged · ${preview.skipped} skipped · ${preview.ambiguous} ambiguous or incomplete · ${preview.defaultResets} possible default resets.`;
+      const skipped=[...preview.unknownIds.map(id=>id+' (unknown)'),...preview.mismatchIds.map(id=>id+' (reps/seconds mismatch)')];
+      A.dialog('restore-targets','Restore saved targets?',`<p>${counts}</p>${skipped.length?`<p>Skipped: ${h(skipped.join(', '))}</p>`:''}<p>Forge saves a safety copy first. No history, settings, or decisions will change.</p>${preview.defaultResets?'<label class="check-label"><input id="target-reset-defaults" type="checkbox">Also replace matching configured targets with these backed-up defaults</label>':''}`,`<button class="btn ghost" data-action="close-modal">Cancel</button><button class="btn primary" data-action="restore-targets-confirm">Restore targets</button>`,{text,revision});
       return;
     }
     const imported=A.Store.decode(text);
@@ -114,6 +116,14 @@ A.importData=text=>{
 };
 // Storage is written and verified before mutating UI or timer state. Never save again
 // here: that would rotate out the workspace we just protected.
+// Range/equipment edits do not count as acceptance. Preserve that fact only if
+// the accepted raw values survived unchanged, while still applying existing rounding.
+const adjustAutomatic=(state,e,t,reps=t.reps)=>{
+  const mode=root.ForgeTargetBackup.classify(state,e,t);
+  const weight=t.weight===null?null:E.roundWeight(state,e,t.weight);
+  if(weight!==t.weight||reps!==t.reps)t.provenance=mode==='default'?'default':'ambiguous';
+  t.weight=weight;t.reps=reps;
+};
 const afterRestore=restored=>{
   A.ui.planned=null;A.ui.lastCommitted=null;A.ui.reviewed=false;A.ui.progressExercise=restored.exercises[0].id;
   A.close();A.navigate(restored.session?'session':'today');
@@ -151,15 +161,17 @@ const actions={
   'email-send':()=>{
     // Persist outstanding workspace edits first; never email an unsaved target state.
     A.Store.save();
-    emailResult(root.Native.queueEmailBackup('manual',JSON.stringify(root.ForgeTargetBackup.create(A.s()))));
+    emailResult(root.Native.queueEmailBackup('manual',JSON.stringify(root.ForgeTargetBackup.legacySnapshot(A.s()))));
     A.openEmailBackups();A.toast('Target backup queued.');
   },
   'email-retry':()=>{emailResult(root.Native.retryEmailBackups());A.openEmailBackups();A.toast('Retry scheduled.');},
   'restore-targets-confirm':()=>{
-    const merged=root.ForgeTargetBackup.merge(A.s(),A.ui.modal.data.doc);
-    if(!merged.matched)throw new Error('No matching exercises remain.');
-    A.Store.restore(JSON.stringify(merged.state),'targets');
-    A.ui.planned=null;A.close();A.render();A.toast('Saved '+merged.matched+' manual target(s). Other workspace data was not changed.');
+    if(A.Store.error||!A.s()||A.s().session)throw new Error('Restore requires an unlocked workspace without an active workout.');
+    const {text,revision}=A.ui.modal.data;
+    const merged=root.ForgeTargetBackup.merge(A.s(),text,{resetDefaults:$('target-reset-defaults')?.checked===true});
+    if(!merged.changed){A.toast('No targets changed.');A.close();return;}
+    A.Store.restore(JSON.stringify(merged.state),'targets',revision);
+    A.ui.planned=null;A.close();A.render();A.toast('Saved '+merged.changed+' target(s). Other workspace data was not changed.');
   },
   'nav':d=>{A.captureLog();A.save();A.navigate(d.route);},
   'workspace-archives':()=>A.openArchives(),
@@ -224,15 +236,15 @@ const actions={
     A.toast(count?count+' recommendation(s) deferred to your next workout.':'Nothing is outstanding.',4000);
   },
   'review-start':()=>{A.ui.reviewed=true;A.close();actions['continue-plan']();},
-  'conservative-starts':()=>{document.querySelectorAll('.start-weight').forEach(input=>{const e=E.ex(A.s(),input.dataset.id);input.value=E.roundWeight(A.s(),e,e.suggested);});A.toast('Conservative suggestions filled. Review them before continuing.',5000);},
+  'conservative-starts':()=>{document.querySelectorAll('.start-weight').forEach(input=>{const e=E.ex(A.s(),input.dataset.id);input.value=E.roundWeight(A.s(),e,e.suggested);input.dataset.initial=input.value;});A.toast('Conservative suggestions filled. Review them before continuing.',5000);},
   'save-starts':()=>{
     const data=A.ui.modal.data,s=A.s();const values=[];
-    document.querySelectorAll('.start-weight').forEach(input=>{if(input.value.trim()==='')throw new Error('Enter every weight, or use conservative starts.');const w=Number(input.value);if(!Number.isFinite(w)||w<0||w>1000)throw new Error('Weights must be between 0 and 1,000 kg.');values.push([input.dataset.id,w]);});
+    document.querySelectorAll('.start-weight').forEach(input=>{if(input.value.trim()==='')throw new Error('Enter every weight, or use conservative starts.');const w=Number(input.value);if(!Number.isFinite(w)||w<0||w>1000)throw new Error('Weights must be between 0 and 1,000 kg.');values.push([input.dataset.id,w,input.dataset.initial===input.value]);});
     // Starting loads typed here are explicit: they are stored exactly as entered.
-    for(const [id,w] of values){
+    for(const [id,w,initial] of values){
       const e=E.ex(s,id),current=s.targets[id]||{reps:e.min};
       const reps=Number.isInteger(Number(current.reps))?Math.min(3600,Math.max(1,Number(current.reps))):e.min;
-      const result=E.setTarget(s,e,w,reps);
+      const result=E.setTarget(s,e,w,reps,initial?'initial':'manual');
       if(result.error)throw new Error(e.name+': '+result.error);
       applyTargetToSession(id,result.target.weight,result.target.reps,true);
     }
@@ -371,12 +383,14 @@ const actions={
     if(['deadlift','squats','farmer-carries'].includes(e.id))e.group='SOLO';
     e.primary=$('edit-primary').checked;e.compound=$('edit-compound').checked;e.warmup=$('edit-warmup').checked;e.active=$('edit-active').checked;e.note=$('edit-note').value.slice(0,2000);e.substitutes=[...data.substitutes];
     if(data.id){
-      A.s().exercises=A.s().exercises.map(x=>x.id===e.id?e:x);
+      const previous=E.ex(A.s(),e.id);
       const t=A.s().targets[e.id];
+      if(t.manual!==true&&t.provenance===undefined)t.provenance=root.ForgeTargetBackup.classify(A.s(),previous,t);
+      A.s().exercises=A.s().exercises.map(x=>x.id===e.id?e:x);
       // Only automatic targets follow a changed range or equipment list.
-      if(t.manual!==true){t.reps=Math.min(e.max,Math.max(e.min,t.reps));if(t.weight!==null)t.weight=E.roundWeight(A.s(),e,t.weight);}
+      if(t.manual!==true)adjustAutomatic(A.s(),e,t,Math.min(e.max,Math.max(e.min,t.reps)));
     }
-    else{A.s().exercises.push(e);A.s().targets[e.id]={weight:e.type==='bodyweight'||e.equipment==='bodyweight'?0:null,reps:e.min};}
+    else{A.s().exercises.push(e);A.s().targets[e.id]={weight:e.type==='bodyweight'||e.equipment==='bodyweight'?0:null,reps:e.min,provenance:'default'};}
     A.save();A.refreshPlanned();A.close();A.render();A.toast('Exercise saved.');
   },
   'archive-exercise':d=>A.confirm('Archive this exercise?','It is removed from new routines, not from your history. Show archived exercises in the Library to bring it back.','archive-actual','Archive',{id:d.id}),
@@ -401,7 +415,7 @@ const actions={
       const t=A.s().targets[e.id];
       // Automatic targets follow the equipment list. A manual override is preserved.
       if(t.manual===true){kept++;continue;}
-      if(t.weight!==null)t.weight=E.roundWeight(A.s(),e,t.weight);
+      adjustAutomatic(A.s(),e,t);
     }
     recomputeSuggestions();A.save();A.refreshPlanned();A.close();A.render();
     A.toast('Loadable weights updated.'+(kept?' '+kept+' manual target'+(kept===1?'':'s')+' kept exactly as saved.':''),5500);
@@ -415,6 +429,9 @@ const actions={
   'export':()=>{
     A.captureLog();A.save();
     exportText(JSON.stringify({...E.clone(A.s()),exportedAt:new Date().toISOString()},null,2),'forge-backup-'+E.localDate()+'.json');
+  },
+  'export-targets':()=>{
+    exportText(JSON.stringify(root.ForgeTargetBackup.create(A.s())),'forge-targets-'+E.localDate()+'.json');
   },
   'import':()=>{if(A.Store.native)root.Native.importBackup();else $('backup-file').click();},
   'restore-confirm':()=>restore(A.ui.modal.data.text,'backup',A.ui.modal.data.preview)
@@ -447,6 +464,7 @@ document.addEventListener('change',event=>{
 document.addEventListener('input',background(event=>{
   if(A.Store.error)return;
   const el=event.target;
+  if(el.classList.contains('start-weight'))delete el.dataset.initial;
   if(el.id==='exercise-search'){const caret=el.selectionStart;A.ui.search=el.value;A.render();$('exercise-search')?.focus();$('exercise-search')?.setSelectionRange(caret,caret);}
   if(['log-reps','log-weight','log-note','log-failed'].includes(el.id)){A.captureLog();A.save();}
   if(el.id==='finish-note'&&A.s()?.session){A.s().session.note=el.value.slice(0,5000);A.save();}

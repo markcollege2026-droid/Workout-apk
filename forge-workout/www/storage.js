@@ -108,7 +108,7 @@ const persist=function(candidate,sessionId){
   const next={...candidate,updatedAt:Date.now()},raw=JSON.stringify(next);
   if(native){
     if(sessionId&&root.Native.commitWorkout){
-      const snapshot=JSON.stringify(root.ForgeTargetBackup.create(next));
+      const snapshot=JSON.stringify(root.ForgeTargetBackup.legacySnapshot(next));
       checked(root.Native.commitWorkout(raw,original,sessionId,snapshot));
     }else checked(root.Native.saveState(raw,original));
   }
@@ -129,8 +129,9 @@ store.save=function(candidate=store.state,sessionId=null){
   }
 };
 store.restore=function(text,which,preview=store.captureRestore()){
-  const next=store.decode(text);
-  if(which!=='targets')next.updatedAt=Date.now();
+  if(which==='targets'&&(store.error||!store.state||store.state.session))fail('workspace_locked','Target restore requires an unlocked workspace without an active workout.');
+  const next=which==='targets'?JSON.parse(text):store.decode(text);
+  if(which==='targets')E.validate(next);else next.updatedAt=Date.now();
   const raw=JSON.stringify(next);
   if(store.errorCode==='storage_read')fail('storage_read','Storage must be readable before it can be replaced safely.');
   const info=current();

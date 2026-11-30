@@ -176,14 +176,14 @@ function recomputeSuggestions(s,now=Date.now()){
 function outstandingSuggestions(s){return Object.values(s.suggestions||{}).filter(outstanding);}
 function findSuggestion(s,id){return s.suggestions?.[id]||null;}
 // Explicit user-entered target. Validates absolute limits and keeps the entered values.
-function setTarget(s,e,weight,reps){
+function setTarget(s,e,weight,reps,provenance='manual'){
   const w=Number(weight),r=Number(reps);
   const unit=e.type==='timed'?'seconds':'reps';
   if(!Number.isFinite(w)||weight===''||weight===null)return {error:'Enter a weight between '+LIMITS.weight.min+' and '+LIMITS.weight.max+' kg.'};
   if(w<LIMITS.weight.min||w>LIMITS.weight.max)return {error:'Weights must be between '+LIMITS.weight.min+' and '+LIMITS.weight.max+' kg.'};
   if(reps===''||reps===null||!Number.isFinite(r)||!Number.isInteger(r))return {error:'Enter a whole number of '+unit+'.'};
   if(r<LIMITS.reps.min||r>LIMITS.reps.max)return {error:'Target '+unit+' must be between '+LIMITS.reps.min+' and '+LIMITS.reps.max+'.'};
-  const stored={weight:rounded(w),reps:r,manual:true,overriddenAt:Date.now()};
+  const stored={weight:rounded(w),reps:r,manual:true,overriddenAt:Date.now(),provenance:provenance==='initial'?'initial':'manual'};
   s.targets[e.id]=stored;
   // An explicit choice settles an OUTSTANDING proposal as rejected: the decision is
   // persisted instead of merely deleting the card, so recalculation cannot re-ask it. The
@@ -470,7 +470,7 @@ function accept(s,id,weight=null,reps=null){
   // Accepting a proposal is an automatic-origin target, not a manual override: it keeps
   // normal rounding/clamping behaviour. Only an explicit edit is marked manual.
   const sug=findSuggestion(s,id);if(!sug||!outstanding(sug))return false;
-  s.targets[id]={weight:weight===null?sug.weight:weight,reps:reps===null?sug.reps:reps,manual:false};
+  s.targets[id]={weight:weight===null?sug.weight:weight,reps:reps===null?sug.reps:reps,manual:false,provenance:'accepted'};
   sug.decision='accepted';sug.accepted=true;sug.decidedAt=Date.now();
   sug.targetSnapshot={weight:s.targets[id].weight,reps:s.targets[id].reps};
   delete sug.deferredAt;

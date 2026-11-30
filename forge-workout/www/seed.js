@@ -72,7 +72,7 @@
       order:i, note:'', equipmentTag:r[0]==='band-pulldown'?'Resistance band (kg-equivalent)':'', substitutes:substitutes[r[0]]||[]
     }));
     const targets = {};
-    exercises.forEach(e => targets[e.id]={weight:e.equipment==='bodyweight'?0:null,reps:e.min});
+    exercises.forEach(e => targets[e.id]={weight:e.equipment==='bodyweight'?0:null,reps:e.min,provenance:'default'});
     return {
       version:2, createdAt:Date.now(), updatedAt:Date.now(), exercises, targets, suggestions:{},
       sessions:[], session:null, bodyweights:[], pairOverrides:{},
