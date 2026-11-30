@@ -1086,7 +1086,7 @@ test('the app layer: a saved decision survives app restart from storage',()=>{
   const dom=new JSDOM(html,{url:'https://forge.test/',runScripts:'outside-only',pretendToBeVisual:true});
   const w=dom.window;w.scrollTo=()=>{};
   let saved='';
-  w.Native={previousState:()=>'{"available":false}',workspaceCurrent:()=>JSON.stringify({available:!!saved,state:saved||null,recovery:false,revision:saved||"absent"}),saveState:json=>{saved=json;return 'ok';},emailBackupEnabled:()=>false,commitWorkout:(json,prior,id,snapshot)=>{assert.equal(snapshot,'');saved=json;return 'ok';},keepScreenAwake:()=>{},
+  w.Native={previousState:()=>'{"available":false}',authorizeWorkspace:()=>'ok',workspaceCurrent:()=>JSON.stringify({available:!!saved,state:saved||null,recovery:false,revision:saved||"absent"}),saveState:json=>{saved=json;return 'ok';},emailBackupEnabled:()=>false,commitWorkout:(json,prior,id,snapshot)=>{assert.equal(snapshot,'');saved=json;return 'ok';},keepScreenAwake:()=>{},
     setReminders:()=>{},permissions:()=>'{"native":true}',startTimer:()=>{},cancelTimer:()=>{},testAlert:()=>{},
     timerState:()=>'{}',requestNotifications:()=>{},requestExactAlarms:()=>{},exportBackup:()=>{},importBackup:()=>{}};
   w.eval(bundle);
@@ -1102,7 +1102,7 @@ test('the app layer: a saved decision survives app restart from storage',()=>{
     // Restart: a brand-new window loads the same stored workspace.
     const dom2=new JSDOM(html,{url:'https://forge.test/',runScripts:'outside-only',pretendToBeVisual:true});
     const w2=dom2.window;w2.scrollTo=()=>{};
-    w2.Native={...w.Native,workspaceCurrent:()=>JSON.stringify({available:!!saved,state:saved||null,recovery:false,revision:saved||"absent"})};
+    w2.Native={...w.Native,authorizeWorkspace:()=>'ok',workspaceCurrent:()=>JSON.stringify({available:!!saved,state:saved||null,recovery:false,revision:saved||"absent"})};
     w2.eval(bundle);
     try{
       const A2=w2.ForgeApp;

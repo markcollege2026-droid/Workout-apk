@@ -34,7 +34,7 @@ A.scheduleTimer=()=>{
   if(A.Store.native)root.Native.startTimer(Math.round(timer.deadline),timer.kind,label,s.settings.sound,s.settings.vibrate,'rest');
   else enableAudio();
 };
-A.cancelTimer=()=>{if(A.Store.native)root.Native.cancelTimer('rest');if(A.s()?.session)A.s().session.timer=null;};
+A.cancelTimer=()=>{if(A.Store.native)root.Native.cancelTimer('rest');};
 /* Work timer = the timed exercise itself. It never shares state with the rest timer. */
 A.scheduleWorkTimer=()=>{
   const s=A.s(),timer=s.session?.workTimer;if(!timer)return;
@@ -43,14 +43,13 @@ A.scheduleWorkTimer=()=>{
   if(A.Store.native)root.Native.startTimer(Math.round(timer.deadline),'work',label,s.settings.sound,s.settings.vibrate,'work');
   else enableAudio();
 };
-A.cancelWorkTimer=()=>{if(A.Store.native)root.Native.cancelTimer('work');if(A.s()?.session)A.s().session.workTimer=null;};
+A.cancelWorkTimer=()=>{if(A.Store.native)root.Native.cancelTimer('work');};
 const workElapsed=timer=>Math.max(0,Math.min(timer.total,Math.round((Math.min(Date.now(),timer.deadline)-(timer.deadline-timer.total*1000))/1000)));
 A.finishWorkTimer=options=>{
   const s=A.s();if(!s.session?.workTimer)return null;
   const result=E.finishWork(s,options||{});
   if(!result){return null;}
-  if(A.Store.native)root.Native.cancelTimer('work');
-  A.scheduleTimer();A.save();A.render();
+  A.save();A.cancelWorkTimer();A.scheduleTimer();A.render();
   return result;
 };
 A.captureLog=(strict=false,sess=A.s()?.session)=>{
@@ -192,7 +191,7 @@ const actions={
   'close-modal':()=>{if(A.ui.modal?.type==='review')A.ui.reviewed=true;A.close();},
   'preview-info':()=>A.previewInfo(),
   'help':()=>A.help(),
-  'confirm-dialog':()=>{const data=A.ui.modal.data;A.close();if(data.action==='commit-actual')commitActual();else if(data.action==='discard-session-actual'){A.cancelTimer();A.cancelWorkTimer();A.s().session=null;A.ui.planned=null;A.save();A.screenAwake();A.navigate('today');A.toast('Session discarded. Saved history is unchanged.');}else if(data.action==='reset-pairs-actual'){A.s().pairOverrides={};A.save();A.openPairing(data.id);}else if(data.action==='archive-actual'){const e=E.ex(A.s(),data.id);e.active=false;A.save();A.refreshPlanned();A.render();A.toast('Archived. History and targets are preserved.');}},
+  'confirm-dialog':()=>{const data=A.ui.modal.data;A.close();if(data.action==='commit-actual')commitActual();else if(data.action==='discard-session-actual'){A.s().session=null;A.save();A.cancelTimer();A.cancelWorkTimer();A.ui.planned=null;A.screenAwake();A.navigate('today');A.toast('Session discarded. Saved history is unchanged.');}else if(data.action==='reset-pairs-actual'){A.s().pairOverrides={};A.save();A.openPairing(data.id);}else if(data.action==='archive-actual'){const e=E.ex(A.s(),data.id);e.active=false;A.save();A.refreshPlanned();A.render();A.toast('Archived. History and targets are preserved.');}},
   'block-toggle':d=>{const s=A.s(),sel=s.settings.selectedBlocks;s.settings.selectedBlocks=sel.includes(d.id)?sel.filter(id=>id!==d.id):[...sel,d.id];A.ui.planned=null;A.save();A.render();},
   'plan-workout':()=>{
     if(A.s().session){A.navigate('session');return;}
@@ -267,13 +266,13 @@ const actions={
     const task=sess.queue[0],exercise=task&&E.ex(s,task.exerciseId);
     // A timed exercise is started with its own work countdown, never logged by a tap.
     if(exercise&&exercise.type==='timed'&&!task.warmup){actions['work-start']();return;}
-    enableAudio();const rec=E.completeSet(s);if(!rec)return;A.scheduleTimer();A.save();A.render();window.scrollTo({top:0,behavior:'smooth'});
+    enableAudio();const rec=E.completeSet(s);if(!rec)return;A.save();A.scheduleTimer();A.render();window.scrollTo({top:0,behavior:'smooth'});
   },
   'work-start':()=>{
     const s=A.s();if(!s.session)return;
     const result=E.startWork(s);
     if(result.error){A.toast(result.error,5000);return;}
-    enableAudio();A.scheduleWorkTimer();A.save();A.render();
+    enableAudio();A.save();A.scheduleWorkTimer();A.render();
     A.toast(result.exercise.name+' · hold timer started for '+result.total+' seconds.',2600);
   },
   'work-finish':()=>{
@@ -284,17 +283,17 @@ const actions={
   },
   'work-cancel':()=>{
     const s=A.s();if(!s.session?.workTimer)return;
-    A.cancelWorkTimer();A.save();A.render();
+    s.session.workTimer=null;A.save();A.cancelWorkTimer();A.render();
     A.toast('Hold timer cancelled. No set was recorded.',4000);
   },
   'confirm-set':()=>{confirmPending();A.save();A.render();A.toast('Set saved.',1400);},
   'set-rir':d=>{A.captureLog();const sess=A.s().session,rec=sess?.records.find(r=>r.id===sess.pendingLogId);if(!rec)return;const v=Number(d.value);rec.rir=rec.rir===v?null:v;A.save();A.render();},
   'timer-adjust':d=>{
     const t=A.s().session?.timer;if(!t)return;A.captureLog();const delta=Number(d.delta);
-    t.deadline=Math.max(Date.now()+1000,t.deadline+delta*1000);t.total=Math.max(1,t.total+delta);A.scheduleTimer();A.save();A.render();
+    t.deadline=Math.max(Date.now()+1000,t.deadline+delta*1000);t.total=Math.max(1,t.total+delta);A.save();A.scheduleTimer();A.render();
   },
-  'timer-skip':()=>{A.captureLog();A.cancelTimer();A.save();A.render();},
-  'undo':()=>{if(!A.s().session?.records.length)return;A.cancelTimer();E.undoSet(A.s());A.save();A.render();A.toast('Last set undone. No history or progression penalty.');},
+  'timer-skip':()=>{if(!A.s()?.session)return;A.captureLog();A.s().session.timer=null;A.save();A.cancelTimer();A.render();},
+  'undo':()=>{if(!A.s().session?.records.length)return;A.s().session.timer=null;E.undoSet(A.s());A.save();A.cancelTimer();A.render();A.toast('Last set undone. No history or progression penalty.');},
   'unavailable':d=>{
     if(A.s().session?.pendingLogId){A.toast('Confirm the set you just finished first.');return;}
     const result=E.substitute(A.s(),d.entry);if(result.error){A.toast(result.error,5000);return;}
@@ -489,9 +488,9 @@ const expireWork=complete=>{
   // A native delivery (or an expired stored deadline) means the full hold was completed.
   const result=E.finishWork(s,complete?{elapsed:timer.total,at:Date.now()}:{at:Date.now()});
   if(!result)return false;
-  if(A.Store.native)root.Native.cancelTimer('work');
+  A.save();A.cancelWorkTimer();
   if(!A.Store.native)A.alert();
-  A.scheduleTimer();A.save();A.render();
+  A.scheduleTimer();A.render();
   A.toast((result.early?'Hold ended after ':'Hold complete: ')+result.seconds+'s. Confirm the set, then rest.',3800);
   return true;
 };

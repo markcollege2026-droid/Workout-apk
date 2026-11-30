@@ -12,11 +12,13 @@ import java.util.Arrays;
 /** Uses the production SQLite helper against a separate fixture database on an emulator. */
 public final class WorkspaceIntegrityTest extends Instrumentation {
     private int assertions;
-    @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
+    private String stage;
+    private static final String KILL_FIXTURE="forge-kill-fixture.sqlite";
+    @Override public void onCreate(Bundle args) { super.onCreate(args); stage=args.getString("stage",""); start(); }
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
-            runChecks();
+            if(stage.isEmpty())runChecks();else processDeath();
             report.putString("stream", "\nFORGE_INTEGRITY_PASS: " + assertions + " assertions\n");
             finish(Activity.RESULT_OK, report);
         } catch (Throwable e) {
@@ -86,6 +88,10 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
             checkUpgrade(activity,false);
             checkUpgrade(activity,true);
             checkUnexpectedVersion(activity);
+            checkCorruptFile(activity);
+            java.util.List<Integer> jobs=new java.util.ArrayList<>();
+            check(!EmailBackupJob.ensureJobs(true,id->{jobs.add(id);return id!=EmailBackupJob.PERIODIC;})&&
+                jobs.equals(Arrays.asList(EmailBackupJob.PERIODIC,EmailBackupJob.NOW)),"scheduler refusal was not reported or prevented the other job");
         } finally {
             activity.deleteDatabase(fixture);
             runOnMainSync(activity::finish);
@@ -193,8 +199,16 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
         sql.execSQL("UPDATE workspace SET state=CAST(x'610062' AS TEXT) WHERE id=1");
         check("a\0b".equals(db.row(1).getString("state")),"NUL byte was truncated");
         sql.execSQL("UPDATE workspace SET state=CAST(x'61ff62' AS TEXT) WHERE id=1");
-        try{db.readWorkspace();throw new AssertionError("invalid UTF-8 looked readable");}catch(java.nio.charset.CharacterCodingException expected){ }
-        check(Arrays.equals(db.workspaceBytes(1),new byte[]{97,(byte)255,98}),"invalid UTF-8 could not be exported byte-for-byte");
+        org.json.JSONObject read=db.readWorkspace();
+        check(read.getBoolean("invalidEncoding")&&!read.has("state"),"invalid UTF-8 looked readable");
+        byte[] original=new byte[]{97,(byte)255,98};
+        check(Arrays.equals(db.workspaceBytes(1),original),"invalid UTF-8 could not be exported byte-for-byte");
+        String previous=db.row(2).getString("state");
+        db.persist(previous,null,previous,true,null,read.getString("revision"));
+        check(previous.equals(db.row(1).getString("state"))&&previous.equals(db.row(2).getString("state")),"invalid UTF-8 recovery touched the previous row");
+        long rowid;
+        try(Cursor c=sql.rawQuery("SELECT max(rowid) FROM workspace_archive WHERE row_id=1",null)){c.moveToFirst();rowid=c.getLong(0);}
+        check(Arrays.equals(db.archiveBytes("workspace_archive:"+rowid),original),"invalid UTF-8 was not archived byte-for-byte");
     }
     private void checkUpgrade(MainActivity activity,boolean withOutbox) throws Exception {
         String name="forge-upgrade-fixture-"+withOutbox+".sqlite";
@@ -208,6 +222,48 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
                 check(helper.row(2).getLong("modified")==202,"row 2 timestamp was not preserved");
             }
         }finally{activity.deleteDatabase(name);}
+    }
+    private void checkCorruptFile(MainActivity activity) throws Exception {
+        String name="forge-corrupt-fixture.sqlite";
+        activity.deleteDatabase(name);
+        java.io.File file=activity.getDatabasePath(name);
+        byte[] corrupt=new byte[4096];Arrays.fill(corrupt,(byte)0x55);
+        try{
+            try(java.io.FileOutputStream output=new java.io.FileOutputStream(file)){output.write(corrupt);}
+            try(MainActivity.WorkspaceDatabase db=new MainActivity.WorkspaceDatabase(activity,name)){
+                try{db.getWritableDatabase();throw new AssertionError("corrupt file was replaced or opened");}catch(SQLiteException expected){ }
+            }
+            check(file.isFile()&&Arrays.equals(java.nio.file.Files.readAllBytes(file.toPath()),corrupt),"corruption handler changed original bytes");
+        }finally{activity.deleteDatabase(name);}
+    }
+    private void processDeath() throws Exception {
+        android.content.Context c=getTargetContext();
+        android.content.SharedPreferences marker=c.getSharedPreferences("forge_test_kill",0);
+        final String before="{\"version\":2,\"workout\":\"open\"}",after="{\"version\":2,\"workout\":\"committed\"}";
+        EmailBackups.Event event=new EmailBackups.Event("session-fixture-crash","session","{}","fixture@example.com","https://script.google.com/macros/s/fixture-only/exec",EmailBackups.digest("{}"),0,false,null);
+        if(stage.startsWith("kill-")){
+            c.deleteDatabase(KILL_FIXTURE);
+            try(MainActivity.WorkspaceDatabase helper=new MainActivity.WorkspaceDatabase(c,KILL_FIXTURE)){
+                helper.persist(before,null,null,false);
+                SQLiteDatabase sql=helper.getWritableDatabase();
+                sql.beginTransaction();
+                helper.persist(after,before,null,false,event);
+                if(stage.equals("kill-after")){sql.setTransactionSuccessful();sql.endTransaction();}
+                check(marker.edit().putString("phase",stage).commit(),"could not mark reached crash point");
+                android.os.Process.killProcess(android.os.Process.myPid());
+                Thread.sleep(10_000);
+                throw new AssertionError("fixture process was not killed");
+            }
+        }
+        boolean committed="verify-after".equals(stage);
+        if(!committed&&!"verify-before".equals(stage))throw new AssertionError("unknown process death stage");
+        check((committed?"kill-after":"kill-before").equals(marker.getString("phase","")),"did not reach crash point");
+        try(MainActivity.WorkspaceDatabase helper=new MainActivity.WorkspaceDatabase(c,KILL_FIXTURE)){
+            check((committed?after:before).equals(helper.row(1).getString("state")),"workspace did not respect commit boundary across process death");
+            try(Cursor r=helper.getWritableDatabase().rawQuery("SELECT payload FROM email_backup_outbox WHERE id=?",new String[]{event.id})){
+                check(r.moveToFirst()==committed&&(!committed||event.payload.equals(r.getString(0))),"outbox was not atomic across process death");
+            }
+        }finally{c.deleteDatabase(KILL_FIXTURE);marker.edit().clear().commit();}
     }
     private void checkUnexpectedVersion(MainActivity activity){
         String name="forge-future-fixture.sqlite";

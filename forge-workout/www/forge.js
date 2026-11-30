@@ -18,6 +18,18 @@ var __spreadValues = (a, b) => {
   return a;
 };
 var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
+var __objRest = (source, exclude) => {
+  var target = {};
+  for (var prop in source)
+    if (__hasOwnProp.call(source, prop) && exclude.indexOf(prop) < 0)
+      target[prop] = source[prop];
+  if (source != null && __getOwnPropSymbols)
+    for (var prop of __getOwnPropSymbols(source)) {
+      if (exclude.indexOf(prop) < 0 && __propIsEnum.call(source, prop))
+        target[prop] = source[prop];
+    }
+  return target;
+};
 (function() {
   "use strict";
   if (!Object.fromEntries) Object.fromEntries = function(entries) {
@@ -1082,6 +1094,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       if (t.overriddenAt != null) row.overriddenAt = t.overriddenAt;
       return row;
     });
+    targets.sort((a, b) => a.exerciseId < b.exerciseId ? -1 : a.exerciseId > b.exerciseId ? 1 : 0);
     return decode({ format, version, createdAt, workspaceVersion: state.version, targets });
   }
   function merge(state, backup, { resetDefaults = false } = {}) {
@@ -1146,8 +1159,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       return { text, recovery: previous !== null || modified !== null || browserKeys().length > 0, revision: JSON.stringify([text, previous, modified]) };
     }
     const row = JSON.parse(root.Native.workspaceCurrent());
-    if (!row || row.error || typeof row.available !== "boolean" || typeof row.recovery !== "boolean" || typeof row.revision !== "string" || !row.revision || (row.available ? typeof row.state !== "string" : row.state != null)) fail("storage_read", "The database could not be read safely.");
-    return { text: row.available ? row.state : null, recovery: row.recovery, revision: row.revision };
+    if (!row || row.error || typeof row.available !== "boolean" || typeof row.recovery !== "boolean" || typeof row.revision !== "string" || !row.revision || (row.invalidEncoding === true ? !row.available || row.state != null : row.available ? typeof row.state !== "string" : row.state != null)) fail("storage_read", "The database could not be read safely.");
+    return { text: row.available && row.invalidEncoding !== true ? row.state : null, recovery: row.recovery, revision: row.revision, invalidEncoding: row.invalidEncoding === true };
   };
   store.captureRestore = () => {
     const info = current();
@@ -1222,6 +1235,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   try {
     const info = current();
     original = info.text;
+    if (info.invalidEncoding) fail("invalid_encoding", "The current row contains invalid UTF-8. Export the original bytes before restoring.");
     if (original !== null) {
       store.state = store.decode(original);
       baseline = JSON.stringify(store.state);
@@ -1230,6 +1244,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       store.state = root.ForgeSeed.createState();
       store.isNew = true;
     }
+    if (native && root.Native.authorizeWorkspace(info.revision) !== "ok") fail("storage_read", "The database did not authorize workspace writes.");
   } catch (e) {
     store.state = null;
     store.error = e.code ? e.message : "Saved data could not be read.";
@@ -1292,8 +1307,11 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
   store.restore = function(text, which, preview = store.captureRestore()) {
     if (which === "targets" && (store.error || !store.state || store.state.session)) fail("workspace_locked", "Target restore requires an unlocked workspace without an active workout.");
     const next = which === "targets" ? JSON.parse(text) : store.decode(text);
-    if (which === "targets") E.validate(next);
-    else next.updatedAt = Date.now();
+    if (which === "targets") {
+      E.validate(next);
+      const _a = store.state, { targets: oldTargets } = _a, oldState = __objRest(_a, ["targets"]), _b = next, { targets: newTargets } = _b, newState = __objRest(_b, ["targets"]);
+      if (JSON.stringify(oldState) !== JSON.stringify(newState)) fail("invalid_workspace", "Target restore cannot change other workspace data.");
+    } else next.updatedAt = Date.now();
     const raw = JSON.stringify(next);
     if (store.errorCode === "storage_read") fail("storage_read", "Storage must be readable before it can be replaced safely.");
     const info = current();
@@ -1653,10 +1671,11 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       return;
     }
     const time = (value) => value ? h(new Date(value).toLocaleString()) : "Never";
+    const retained = Array.isArray(s.reviewItems) ? s.reviewItems.map((r) => "<li>".concat(time(r.queuedAt), " · ").concat(h(r.kind), " · ").concat(h(r.status), "<br><small>").concat(h(r.id), "</small></li>")).join("") : "";
     A.dialog(
       "email-backups",
       "Email backups",
-      '<p class="intro">After a workout is saved, Forge can email a target-only snapshot through your own Google Apps Script. Workout history is not sent.</p><div class="form-grid"><label class="check-label span-two"><input id="email-enabled" type="checkbox" '.concat(s.enabled ? "checked" : "", '>Enable automatic email after workout commits</label><label class="span-two"><span class="field-label">Recipient email</span><input id="email-recipient" type="email" maxlength="254" value="').concat(h(s.email), '"></label><label class="span-two"><span class="field-label">Apps Script web-app URL (ends in /exec)</span><input id="email-url" type="url" value="').concat(h(s.url), '"></label><label class="span-two"><span class="field-label">Shared token</span><input id="email-token" type="password" maxlength="160" autocomplete="off" placeholder="').concat(s.hasToken ? "Saved · leave blank to keep" : "32+ random characters", '"></label><label class="check-label span-two"><input type="checkbox" id="email-clear-token">Clear the token (disable automatic backups first)</label></div><p class="form-hint">Save the settings before testing or sending. A queued item stays on this device until the script confirms receipt.</p><div class="notice info">Pending: ').concat(s.pending || 0, " · Failed attempts: ").concat(s.failed || 0, "<br>Last backup accepted by MailApp: ").concat(time(s.lastSuccess), "<br>Last test accepted by MailApp: ").concat(time(s.lastTest)).concat(s.needsReview ? "<br>Manual reconciliation required: " + s.needsReview + " retained backup(s). Use Check relay status; Forge will not resend them." : "").concat(s.scheduleRefused ? "<br>Android refused scheduling. Your queue is retained; retry or open Forge again." : "").concat(s.lastError ? "<br>Last error: " + h(s.lastError) : "").concat(s.disabledPending ? "<br>Some queued workout backups are paused while automatic backups are disabled." : "").concat(s.differentDestination ? "<br>Backups for a previous URL or recipient are paused, not deleted." : "", "</div>"),
+      '<p class="intro">After a workout is saved, Forge can email a target-only snapshot through your own Google Apps Script. Workout history is not sent.</p><div class="form-grid"><label class="check-label span-two"><input id="email-enabled" type="checkbox" '.concat(s.enabled ? "checked" : "", '>Enable automatic email after workout commits</label><label class="span-two"><span class="field-label">Recipient email</span><input id="email-recipient" type="email" maxlength="254" value="').concat(h(s.email), '"></label><label class="span-two"><span class="field-label">Apps Script web-app URL (ends in /exec)</span><input id="email-url" type="url" value="').concat(h(s.url), '"></label><label class="span-two"><span class="field-label">Shared token</span><input id="email-token" type="password" maxlength="160" autocomplete="off" placeholder="').concat(s.hasToken ? "Saved · leave blank to keep" : "32+ random characters", '"></label><label class="check-label span-two"><input type="checkbox" id="email-clear-token">Clear the token (disable automatic backups first)</label></div><p class="form-hint">Save the settings before testing or sending. A queued item stays on this device until the script confirms receipt.</p><div class="notice info">Pending: ').concat(s.pending || 0, " · Failed attempts: ").concat(s.failed || 0, "<br>Last backup accepted by MailApp: ").concat(time(s.lastSuccess), "<br>Last test accepted by MailApp: ").concat(time(s.lastTest)).concat(s.needsReview ? "<br>Manual reconciliation required: " + s.needsReview + " retained backup(s). Use Check relay status; Forge will not resend them." : "").concat(s.scheduleRefused ? "<br>Android refused scheduling. Your queue is retained; retry or open Forge again." : "").concat(s.lastError ? "<br>Last error: " + h(s.lastError) : "").concat(s.disabledPending ? "<br>Some queued workout backups are paused while automatic backups are disabled." : "").concat(s.differentDestination ? "<br>Backups for a previous URL or recipient are paused, not deleted." : "", "</div>").concat(retained ? "<p>Recently retained for reconciliation:</p><ul>".concat(retained, "</ul>") : ""),
       '<button class="btn ghost" data-action="email-refresh">Refresh status</button><button class="btn ghost" data-action="email-retry">Retry</button><button class="btn ghost" data-action="email-check">Check relay status</button><button class="btn ghost" data-action="email-test">Test Email</button><button class="btn ghost" data-action="email-send">Send Backup Now</button><button class="btn primary" data-action="email-save">Save settings</button>'
     );
   };
@@ -1825,9 +1844,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     else enableAudio();
   };
   A.cancelTimer = () => {
-    var _a;
     if (A.Store.native) root.Native.cancelTimer("rest");
-    if ((_a = A.s()) == null ? void 0 : _a.session) A.s().session.timer = null;
   };
   A.scheduleWorkTimer = () => {
     var _a;
@@ -1839,9 +1856,7 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     else enableAudio();
   };
   A.cancelWorkTimer = () => {
-    var _a;
     if (A.Store.native) root.Native.cancelTimer("work");
-    if ((_a = A.s()) == null ? void 0 : _a.session) A.s().session.workTimer = null;
   };
   const workElapsed = (timer) => Math.max(0, Math.min(timer.total, Math.round((Math.min(Date.now(), timer.deadline) - (timer.deadline - timer.total * 1e3)) / 1e3)));
   A.finishWorkTimer = (options) => {
@@ -1852,9 +1867,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (!result) {
       return null;
     }
-    if (A.Store.native) root.Native.cancelTimer("work");
-    A.scheduleTimer();
     A.save();
+    A.cancelWorkTimer();
+    A.scheduleTimer();
     A.render();
     return result;
   };
@@ -2100,11 +2115,11 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       A.close();
       if (data.action === "commit-actual") commitActual();
       else if (data.action === "discard-session-actual") {
+        A.s().session = null;
+        A.save();
         A.cancelTimer();
         A.cancelWorkTimer();
-        A.s().session = null;
         A.ui.planned = null;
-        A.save();
         A.screenAwake();
         A.navigate("today");
         A.toast("Session discarded. Saved history is unchanged.");
@@ -2276,8 +2291,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       enableAudio();
       const rec = E.completeSet(s);
       if (!rec) return;
-      A.scheduleTimer();
       A.save();
+      A.scheduleTimer();
       A.render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     },
@@ -2290,8 +2305,8 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
         return;
       }
       enableAudio();
-      A.scheduleWorkTimer();
       A.save();
+      A.scheduleWorkTimer();
       A.render();
       A.toast(result.exercise.name + " · hold timer started for " + result.total + " seconds.", 2600);
     },
@@ -2310,8 +2325,9 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       var _a;
       const s = A.s();
       if (!((_a = s.session) == null ? void 0 : _a.workTimer)) return;
-      A.cancelWorkTimer();
+      s.session.workTimer = null;
       A.save();
+      A.cancelWorkTimer();
       A.render();
       A.toast("Hold timer cancelled. No set was recorded.", 4e3);
     },
@@ -2338,22 +2354,26 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
       const delta = Number(d.delta);
       t.deadline = Math.max(Date.now() + 1e3, t.deadline + delta * 1e3);
       t.total = Math.max(1, t.total + delta);
-      A.scheduleTimer();
       A.save();
+      A.scheduleTimer();
       A.render();
     },
     "timer-skip": () => {
+      var _a;
+      if (!((_a = A.s()) == null ? void 0 : _a.session)) return;
       A.captureLog();
-      A.cancelTimer();
+      A.s().session.timer = null;
       A.save();
+      A.cancelTimer();
       A.render();
     },
     "undo": () => {
       var _a;
       if (!((_a = A.s().session) == null ? void 0 : _a.records.length)) return;
-      A.cancelTimer();
+      A.s().session.timer = null;
       E.undoSet(A.s());
       A.save();
+      A.cancelTimer();
       A.render();
       A.toast("Last set undone. No history or progression penalty.");
     },
@@ -2861,10 +2881,10 @@ var __spreadProps = (a, b) => __defProps(a, __getOwnPropDescs(b));
     if (!timer) return false;
     const result = E.finishWork(s, complete ? { elapsed: timer.total, at: Date.now() } : { at: Date.now() });
     if (!result) return false;
-    if (A.Store.native) root.Native.cancelTimer("work");
+    A.save();
+    A.cancelWorkTimer();
     if (!A.Store.native) A.alert();
     A.scheduleTimer();
-    A.save();
     A.render();
     A.toast((result.early ? "Hold ended after " : "Hold complete: ") + result.seconds + "s. Confirm the set, then rest.", 3800);
     return true;

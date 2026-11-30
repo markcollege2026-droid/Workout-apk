@@ -29,16 +29,24 @@ public final class EmailBackupJob extends JobService {
     static final int NOW=51290, PERIODIC=51291;
     private static final ExecutorService WORKER=Executors.newSingleThreadExecutor();
     private final Map<JobParameters,AtomicBoolean> active=new ConcurrentHashMap<>();
+    interface Submitter { boolean ensure(int jobId); }
+    static boolean ensureJobs(boolean kick,Submitter submitter){
+        boolean periodic=submitter.ensure(PERIODIC);
+        boolean immediate=!kick||submitter.ensure(NOW);
+        return periodic&&immediate;
+    }
     static boolean schedule(Context c,boolean kick){
         boolean ok=false;
         try{
             JobScheduler sched=c.getSystemService(JobScheduler.class);
             ComponentName job=new ComponentName(c,EmailBackupJob.class);
-            boolean periodic=sched.getPendingJob(PERIODIC)!=null||sched.schedule(new JobInfo.Builder(PERIODIC,job).setPersisted(true)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPeriodic(15*60*1000L).build())==JobScheduler.RESULT_SUCCESS;
-            boolean immediate=!kick||sched.getPendingJob(NOW)!=null||sched.schedule(new JobInfo.Builder(NOW,job).setPersisted(true)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setBackoffCriteria(30_000,JobInfo.BACKOFF_POLICY_EXPONENTIAL).build())==JobScheduler.RESULT_SUCCESS;
-            ok=periodic&&immediate;
+            ok=ensureJobs(kick,id->{
+                if(sched.getPendingJob(id)!=null)return true;
+                JobInfo.Builder info=new JobInfo.Builder(id,job).setPersisted(true).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+                if(id==PERIODIC)info.setPeriodic(15*60*1000L);
+                else info.setBackoffCriteria(30_000,JobInfo.BACKOFF_POLICY_EXPONENTIAL);
+                return sched.schedule(info.build())==JobScheduler.RESULT_SUCCESS;
+            });
         }catch(RuntimeException ignored){/* An already committed workout stays committed. */}
         try{EmailBackups.prefs(c).edit().putBoolean("scheduleRefused",!ok).apply();}catch(RuntimeException ignored){ }
         return ok;

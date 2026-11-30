@@ -129,8 +129,23 @@ public class MainActivity extends Activity {
             if(oldV!=1||newV!=2||!table(db,"workspace"))throw new IllegalStateException("Unexpected workspace database schema");
             // A and the installed base both use user_version 1. Do not rewrite workspace
             // rows, timestamps, or archives. A creates its original outbox lazily.
-            try(Cursor c=db.rawQuery("SELECT id,state,modified FROM workspace LIMIT 0",null)){c.getColumnNames();}
+            requireWorkspaceSchema(db);
             EmailBackups.upgradeFrom1(db);
+        }
+        private static void requireWorkspaceSchema(SQLiteDatabase sql){
+            String[] names={"id","state","modified"}, types={"INTEGER","TEXT","INTEGER"};
+            try(Cursor c=sql.rawQuery("PRAGMA table_info(workspace)",null)){
+                for(int i=0;i<names.length;i++){
+                    if(!c.moveToNext()||!names[i].equals(c.getString(1))||!types[i].equalsIgnoreCase(c.getString(2))||
+                       c.getInt(3)!=(i==0?0:1)||c.getInt(5)!=(i==0?1:0))throw new IllegalStateException("Unexpected workspace schema");
+                }
+                if(c.moveToNext())throw new IllegalStateException("Unexpected workspace schema");
+            }
+        }
+        private static void requireKnownRows(SQLiteDatabase sql){
+            try(Cursor c=sql.rawQuery("SELECT 1 FROM workspace WHERE id NOT IN (1,2) LIMIT 1",null)){
+                if(c.moveToFirst())throw new IllegalStateException("Unexpected workspace rows");
+            }
         }
         private static boolean table(SQLiteDatabase db,String name){
             try(Cursor c=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",new String[]{name})){return c.moveToFirst();}
@@ -183,12 +198,18 @@ public class MainActivity extends Activity {
         synchronized JSONObject readWorkspace() throws Exception {
             SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
             try{
-                try(Cursor c=sql.rawQuery("SELECT 1 FROM workspace WHERE id NOT IN (1,2) LIMIT 1",null)){
-                    if(c.moveToFirst())throw new IllegalStateException("Unexpected workspace rows");
-                }
+                requireWorkspaceSchema(sql);requireKnownRows(sql);
                 Raw current=raw(sql,"workspace","id",1);
-                return envelope(current).put("revision",revision(sql,current))
-                    .put("recovery",evidence(sql)||!rowEquals(sql,2,null));
+                String revision=revision(sql,current);
+                boolean recovery=evidence(sql)||!rowEquals(sql,2,null);
+                JSONObject result;
+                try{result=envelope(current);}
+                catch(java.nio.charset.CharacterCodingException e){
+                    // SQLite bytes were read completely; only their UTF-8 decode failed.
+                    // The fingerprint and archive use original bytes, never replacement text.
+                    result=new JSONObject().put("available",true).put("invalidEncoding",true);
+                }
+                return result.put("revision",revision).put("recovery",recovery);
             }finally{sql.endTransaction();}
         }
         synchronized JSONObject row(int id) throws Exception {
@@ -251,7 +272,9 @@ public class MainActivity extends Activity {
         synchronized void persist(String json,String expectedCurrent,String expectedPrevious,boolean archive,EmailBackups.Event event,String expectedRevision){
             SQLiteDatabase sql=getWritableDatabase();sql.beginTransaction();
             try{
-                if(!rowEquals(sql,1,expectedCurrent)||(expectedPrevious!=null&&!rowEquals(sql,2,expectedPrevious)))
+                requireKnownRows(sql);
+                if(((expectedRevision==null||expectedCurrent!=null)&&!rowEquals(sql,1,expectedCurrent))||
+                   (expectedPrevious!=null&&!rowEquals(sql,2,expectedPrevious)))
                     throw new IllegalStateException("Saved data changed. Reopen Forge before trying again.");
                 if(expectedRevision!=null){
                     try{
@@ -277,13 +300,30 @@ public class MainActivity extends Activity {
         Object version=state.opt("version");return version instanceof Number&&((Number)version).doubleValue()==2;
     }
     public final class Bridge {
+        // The bundled UI validates the workspace document before authorizing normal writes.
+        // Merely returning raw bytes, including an empty row, does not authorize them.
+        private boolean ordinaryWritesAllowed;
+        private String inspectedRevision;
         private String workspace(int id){
             try{return db.row(id).toString();}
             catch(Exception e){return "{\"available\":false,\"error\":\"The saved workspace could not be read.\"}";}
         }
         @JavascriptInterface public String workspaceCurrent(){
-            try{return db.readWorkspace().toString();}
-            catch(Exception e){return "{\"error\":\"The saved workspace could not be read safely.\"}";}
+            try{
+                JSONObject result=db.readWorkspace();
+                if(result.optBoolean("invalidEncoding")||(!result.getBoolean("available")&&result.getBoolean("recovery"))){
+                    ordinaryWritesAllowed=false;inspectedRevision=null;
+                }else inspectedRevision=result.getString("revision");
+                return result.toString();
+            }catch(Exception e){
+                ordinaryWritesAllowed=false;inspectedRevision=null;
+                return "{\"error\":\"The saved workspace could not be read safely.\"}";
+            }
+        }
+        @JavascriptInterface public String authorizeWorkspace(String revision){
+            if(revision==null||!revision.equals(inspectedRevision))return "Could not authorize workspace writes.";
+            ordinaryWritesAllowed=true;inspectedRevision=null;
+            return "ok";
         }
         @JavascriptInterface public String workspaceArchives(){
             try{return db.archives().toString();}catch(Exception e){return "null";}
@@ -303,19 +343,23 @@ public class MainActivity extends Activity {
             });
         }
         @JavascriptInterface public String saveState(String json,String expectedCurrent){
+            if(!ordinaryWritesAllowed)return "Workspace is locked for recovery.";
             return persistWorkspace(json,expectedCurrent,null,false,null);
         }
         private String persistWorkspace(String json,String expectedCurrent,String expectedPrevious,boolean archive,String revision){
             try{
                 if(!supportedState(new JSONObject(json)))return "Unsupported workspace version.";
                 if(archive&&revision==null)return "Reopen the restore preview.";
-                db.persist(json,expectedCurrent,expectedPrevious,archive,null,revision);return "ok";
+                db.persist(json,expectedCurrent,expectedPrevious,archive,null,revision);
+                if(archive)ordinaryWritesAllowed=true;
+                return "ok";
             }catch(IllegalStateException e){return e.getMessage();}
             catch(Exception e){return "Workspace write failed. No restore was confirmed.";}
         }
         @JavascriptInterface public boolean emailBackupEnabled(){return new EmailBackups.Config(MainActivity.this).enabled;}
         @JavascriptInterface public String commitWorkout(String json,String expectedCurrent,String sessionId,String snapshot){
             try{
+                if(!ordinaryWritesAllowed)return "Workspace is locked for recovery.";
                 if(!supportedState(new JSONObject(json)))return "Unsupported workspace version.";
                 EmailBackups.Config c=new EmailBackups.Config(MainActivity.this);
                 EmailBackups.Event event=c.enabled?EmailBackups.Event.create(c,"session",sessionId,snapshot):null;

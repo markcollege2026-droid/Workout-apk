@@ -14,8 +14,8 @@ const current=()=>{
   }
   const row=JSON.parse(root.Native.workspaceCurrent());
   if(!row||row.error||typeof row.available!=='boolean'||typeof row.recovery!=='boolean'||typeof row.revision!=='string'||!row.revision||
-     (row.available?typeof row.state!=='string':row.state!=null))fail('storage_read','The database could not be read safely.');
-  return {text:row.available?row.state:null,recovery:row.recovery,revision:row.revision};
+     (row.invalidEncoding===true?(!row.available||row.state!=null):(row.available?typeof row.state!=='string':row.state!=null)))fail('storage_read','The database could not be read safely.');
+  return {text:row.available&&row.invalidEncoding!==true?row.state:null,recovery:row.recovery,revision:row.revision,invalidEncoding:row.invalidEncoding===true};
 };
 store.captureRestore=()=>{
   const info=current();
@@ -79,6 +79,7 @@ store.readRaw=which=>{
 };
 try{
   const info=current();original=info.text;
+  if(info.invalidEncoding)fail('invalid_encoding','The current row contains invalid UTF-8. Export the original bytes before restoring.');
   if(original!==null){
     store.state=store.decode(original);
     baseline=JSON.stringify(store.state);
@@ -86,6 +87,7 @@ try{
     if(info.recovery)fail('missing_current','The current workspace is missing, but a previous copy or safety archive exists.');
     store.state=root.ForgeSeed.createState();store.isNew=true;
   }
+  if(native&&root.Native.authorizeWorkspace(info.revision)!=='ok')fail('storage_read','The database did not authorize workspace writes.');
 }catch(e){store.state=null;store.error=e.code?e.message:'Saved data could not be read.';store.errorCode=e.code||'storage_read';}
 
 const rotateBrowser=(old,next)=>{
@@ -132,7 +134,11 @@ store.save=function(candidate=store.state,sessionId=null){
 store.restore=function(text,which,preview=store.captureRestore()){
   if(which==='targets'&&(store.error||!store.state||store.state.session))fail('workspace_locked','Target restore requires an unlocked workspace without an active workout.');
   const next=which==='targets'?JSON.parse(text):store.decode(text);
-  if(which==='targets')E.validate(next);else next.updatedAt=Date.now();
+  if(which==='targets'){
+    E.validate(next);
+    const {targets:oldTargets,...oldState}=store.state,{targets:newTargets,...newState}=next;
+    if(JSON.stringify(oldState)!==JSON.stringify(newState))fail('invalid_workspace','Target restore cannot change other workspace data.');
+  }else next.updatedAt=Date.now();
   const raw=JSON.stringify(next);
   if(store.errorCode==='storage_read')fail('storage_read','Storage must be readable before it can be replaced safely.');
   const info=current();

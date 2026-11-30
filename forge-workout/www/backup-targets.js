@@ -70,6 +70,7 @@ function create(state,createdAt=Date.now()){
     if(t.overriddenAt!=null)row.overriddenAt=t.overriddenAt;
     return row;
   });
+  targets.sort((a,b)=>a.exerciseId<b.exerciseId?-1:a.exerciseId>b.exerciseId?1:0);
   return decode({format,version,createdAt,workspaceVersion:state.version,targets});
 }
 function merge(state,backup,{resetDefaults=false}={}){

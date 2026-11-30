@@ -113,7 +113,7 @@ final class EmailBackups {
         if(!identicalOrMissing(db,event.id,event))throw new IllegalStateException("Email snapshot insertion could not be verified.");
     }
     static Event next(SQLiteDatabase db,Config config,long now){
-        try(Cursor r=db.rawQuery("SELECT id,kind,payload,email,url,digest,attempts,needs_review FROM "+TABLE+" WHERE delivered_at IS NULL AND not_before<=? AND email=? AND url=? AND (?='1' OR kind<>'session') AND (needs_review=0 OR check_requested=1) ORDER BY queued_at,id LIMIT 1",
+        try(Cursor r=db.rawQuery("SELECT id,kind,payload,email,url,digest,attempts,needs_review FROM "+TABLE+" WHERE delivered_at IS NULL AND not_before<=? AND email=? AND url=? AND (?='1' OR kind<>'session' OR (needs_review=1 AND check_requested=1)) AND (needs_review=0 OR check_requested=1) ORDER BY queued_at,id LIMIT 1",
                 new String[]{Long.toString(now),config.email,config.url,config.enabled?"1":"0"})){
             if(!r.moveToFirst())return null;
             return new Event(r.getString(0),r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),r.getInt(6),r.getInt(7)!=0,null);
@@ -147,7 +147,11 @@ final class EmailBackups {
         try(Cursor r=db.rawQuery("SELECT error FROM "+TABLE+" WHERE delivered_at IS NULL AND error IS NOT NULL ORDER BY not_before DESC LIMIT 1",null)){
             if(r.moveToFirst())j.put("lastError",r.getString(0));
         }
-        return j;
+        org.json.JSONArray retained=new org.json.JSONArray();
+        try(Cursor r=db.rawQuery("SELECT id,kind,queued_at,error FROM "+TABLE+" WHERE delivered_at IS NULL AND needs_review=1 ORDER BY queued_at DESC LIMIT 10",null)){
+            while(r.moveToNext())retained.put(new JSONObject().put("id",r.getString(0)).put("kind",r.getString(1)).put("queuedAt",r.getLong(2)).put("status",r.getString(3)));
+        }
+        return j.put("reviewItems",retained);
     }
     private EmailBackups(){}
 }

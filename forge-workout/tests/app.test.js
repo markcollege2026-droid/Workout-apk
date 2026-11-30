@@ -15,7 +15,7 @@ function nativeBridge(overrides={}){
   const calls=[];
   let saved=null;
   const bridge={
-    workspaceCurrent:()=>JSON.stringify({available:saved!==null,state:saved,recovery:!!bridge.__previous?.available,revision:JSON.stringify([saved,bridge.__previous])}),
+    authorizeWorkspace:()=>'ok',workspaceCurrent:()=>JSON.stringify({available:saved!==null,state:saved,recovery:!!bridge.__previous?.available,revision:JSON.stringify([saved,bridge.__previous])}),
     saveState:json=>{saved=json;calls.push(['save']);return 'ok';},
     keepScreenAwake:awake=>calls.push(['awake',!!awake]),
     setReminders:()=>calls.push(['reminders']),
@@ -546,7 +546,7 @@ test('previous restore persists the evaluated migrated copy and keeps both origi
 
 test('a stale or failed native restore does not report success or change the in-memory workspace',()=>{
   const broken='{"broken":', previous=JSON.stringify(seed());
-  const bridge=nativeBridge({workspaceCurrent:()=>JSON.stringify({available:true,state:broken,recovery:true,revision:"fixture-revision"}),
+  const bridge=nativeBridge({authorizeWorkspace:()=>'ok',workspaceCurrent:()=>JSON.stringify({available:true,state:broken,recovery:true,revision:"fixture-revision"}),
     previousState:()=>JSON.stringify({available:true,state:previous}),
     restorePrevious:(expected,migrated,current)=>{
       assert.equal(expected,previous);assert.equal(current,broken);assert.equal(JSON.parse(migrated).version,2);
@@ -664,7 +664,7 @@ test('a complete workout with a timed hold, logging, rest and COMMIT stays consi
 
 test('archive-only and malformed native envelopes never seed',()=>{
   for(const [response,code] of [[{},'storage_read'],[{available:false},'storage_read'],[{available:true,state:null,recovery:false,revision:'r'},'storage_read'],[{available:false,recovery:true,revision:'r'},'missing_current']]){
-    const n=nativeBridge({workspaceCurrent:()=>JSON.stringify(response)});
+    const n=nativeBridge({authorizeWorkspace:()=>'ok',workspaceCurrent:()=>JSON.stringify(response)});
     const app=boot({native:n.bridge});
     try{assert.equal(app.A.Store.errorCode,code);assert.equal(n.saved,null);}finally{shut(app);}
   }
@@ -685,5 +685,31 @@ test('stale recovery preview and archive quota failure preserve both rows and li
     assert.throws(()=>A.Store.restore(previous,'previous'),/quota/);
     assert.equal(w.localStorage.getItem(CURRENT),current);assert.equal(w.localStorage.getItem(PREVIOUS),previous);
     assert.equal(A.s().settings.rest,194);
+  }finally{shut(app);}
+});
+
+
+test('startup only authorizes native writes after usable state validation',()=>{
+  let grants=0;
+  const fixture=nativeBridge({authorizeWorkspace:()=>{grants++;return 'ok';},workspaceCurrent:()=>JSON.stringify({available:true,invalidEncoding:true,recovery:true,revision:'raw-id'})});
+  const app=boot({native:fixture.bridge});
+  try{
+    assert.equal(app.A.Store.errorCode,'invalid_encoding');
+    assert.equal(grants,0);assert.equal(fixture.saved,null);
+    assert.throws(()=>app.A.Store.save(),/locked/);
+  }finally{shut(app);}
+});
+
+test('manual starting inputs and conservative autofills preserve separate provenance',()=>{
+  const app=boot();const {A,w}=app;
+  try{
+    A.openStarts(['bench-press','incline-bench']);
+    A.actions['conservative-starts']();
+    const field=w.document.querySelector('[data-id="bench-press"].start-weight');
+    field.value='55.5';field.dispatchEvent(new w.Event('input',{bubbles:true}));
+    A.actions['save-starts']();
+    assert.equal(A.s().targets['bench-press'].provenance,'manual');
+    assert.equal(A.s().targets['incline-bench'].provenance,'initial');
+    assert.equal(A.s().targets['incline-bench'].manual,true,'normal progression behavior is unchanged');
   }finally{shut(app);}
 });

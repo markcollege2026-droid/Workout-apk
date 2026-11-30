@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Run only on an emulator. The fixture uses a distinct database name.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'status=$?; echo "::error::Android fixture script stopped at line $LINENO (exit $status)."; exit "$status"' ERR
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
 : "${SDK:?Android SDK environment is missing}"
 BT="$SDK/build-tools/35.0.0"
 PLATFORM="$SDK/platforms/android-35/android.jar"
+if [[ $(adb get-serialno) != emulator-* ]]; then
+  echo 'Refusing to run synthetic upgrade fixtures on a non-emulator device.' >&2
+  exit 1
+fi
+REPO_ROOT=$(git rev-parse --show-toplevel)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK"/{classes,dex}
@@ -30,7 +36,7 @@ if ! git cat-file -e "$BASE_SHA^{commit}" || ! git cat-file -e "$A_SHA^{commit}"
 fi
 for sha in "$BASE_SHA" "$A_SHA"; do
   mkdir -p "$WORK/$sha/forge-workout/signing"
-  git archive "$sha" forge-workout | tar -x -C "$WORK/$sha"
+  git -C "$REPO_ROOT" archive "$sha" forge-workout | tar -x -C "$WORK/$sha"
   cp signing/forge-debug.keystore "$WORK/$sha/forge-workout/signing/forge-debug.keystore"
   bash "$WORK/$sha/forge-workout/scripts/build-apk.sh" --release
   "$BT/apksigner" verify --print-certs "$WORK/$sha/forge-workout/release/Forge-Workout.apk" | grep -F 'certificate SHA-256 digest' > "$WORK/$sha/signer"
@@ -62,3 +68,15 @@ if ! grep -Fq FORGE_INTEGRITY_PASS "$WORK/test.log" || grep -Fq FORGE_INTEGRITY_
   echo "::error::Android SQLite fixture failed ${detail//%/%25}"
   exit 1
 fi
+
+for point in before after; do
+  adb shell am instrument -w -e stage "kill-$point" app.forge.workout.integritytest/app.forge.workout.WorkspaceIntegrityTest > "$WORK/kill.log" || true
+  # The intentionally killed invocation cannot report success; the fresh process
+  # verifies the reached-phase marker and both database records instead.
+  adb shell am instrument -w -e stage "verify-$point" app.forge.workout.integritytest/app.forge.workout.WorkspaceIntegrityTest | tee "$WORK/test.log"
+  if ! grep -Fq FORGE_INTEGRITY_PASS "$WORK/test.log"; then
+    detail=$(grep -m1 -E 'FORGE_INTEGRITY_FAIL|INSTRUMENTATION_FAILED|shortMsg=' "$WORK/test.log" || true)
+    echo "::error::Process death fixture failed $point ${detail//%/%25}"
+    exit 1
+  fi
+done
