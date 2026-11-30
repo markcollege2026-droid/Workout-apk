@@ -243,7 +243,7 @@ const path=require('node:path');
   await expect(featurePage.locator('#email-backup-card')).toContainText('Email target backups');
   await featurePage.locator('[data-action="email-backup-guide"]').click();
   await expect(featurePage.locator('#modal-title')).toContainText('One-time Gmail backup setup');
-  await featurePage.locator('[data-action="close-modal"]').click();
+  await featurePage.locator('[data-action="close-modal"]').first().click();
   check('Email target backups settings card and setup guide modal render cleanly');
   await featurePage.locator('[data-action="recover-previous"]').click();
   await expect(featurePage.locator('#modal-title')).toContainText('Restore the previous workspace');
