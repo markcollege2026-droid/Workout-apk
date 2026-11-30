@@ -165,6 +165,7 @@ const actions={
     A.openEmailBackups();A.toast('Target backup queued.');
   },
   'email-check':()=>{emailResult(root.Native.checkEmailBackups());A.openEmailBackups();A.toast('Relay status check requested. No uncertain backup will be resent.');},
+  'email-retry-paused':()=>{emailResult(root.Native.retryPausedEmailBackups());A.openEmailBackups();A.toast('Retry requested for paused backups on this route.');},
   'email-retry':()=>{emailResult(root.Native.retryEmailBackups());A.openEmailBackups();A.toast('Retry scheduled.');},
   'restore-targets-confirm':()=>{
     if(A.Store.error||!A.s()||A.s().session)throw new Error('Restore requires an unlocked workspace without an active workout.');

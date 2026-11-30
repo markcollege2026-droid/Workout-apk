@@ -11,7 +11,7 @@ The format version is independent of workspace and Android database versions. `c
 | Mode | Provenance / null policy |
 |---|---|
 | `manual` | Deliberate typed/manual configuration, including typed starting values. Numeric load. |
-| `initial` | Conservative suggestion autofilled and confirmed at first use, not a manual edit or accepted progression. Numeric load. Keeps the app’s existing manual-target behavior. |
+| `initial` | Conservative suggestion autofilled and confirmed at first use, not a manual edit or accepted progression. Numeric load, no override timestamp. Keeps the app’s existing manual-target behavior. |
 | `accepted` | An explicitly accepted progression target, or legacy stored values exactly corroborated by an accepted `targetSnapshot`. Numeric load. |
 | `default` | Explicit seed/custom-exercise default, or an unmarked legacy `null` load with the seed minimum. Conveys the actual raw value (including bodyweight zero). |
 | `incomplete-manual` | Legacy manual record with `null` load and valid raw reps. Does not invent a load. |

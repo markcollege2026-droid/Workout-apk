@@ -6,6 +6,7 @@ const vm=require('node:vm');
 const fs=require('node:fs');
 const p=require('node:path');
 const B=require('../www/backup-targets');
+const E=require('../www/engine');
 const {createState}=require('../www/seed');
 
 test('raw targets keep exact values and distinguish seeds, ambiguous legacy and accepted provenance',()=>{
@@ -24,6 +25,36 @@ test('raw targets keep exact values and distinguish seeds, ambiguous legacy and 
   s.targets['bench-press'].weight=null;
   assert.equal(get('bench-press').mode,'incomplete-manual');assert.equal(get('bench-press').weight,null);
   assert.equal(get('pull-ups').mode,'default');
+});
+test('initial, manual, accepted and default exports put timestamps on actual overrides only',()=>{
+  const s=createState();
+  const bench=E.ex(s,'bench-press'), incline=E.ex(s,'incline-bench');
+  E.setTarget(s,bench,75.25,11,'initial');
+  assert.equal(s.targets[bench.id].manual,true);
+  assert.equal(Object.hasOwn(s.targets[bench.id],'overriddenAt'),false);
+  E.setTarget(s,incline,51.25,13);
+  s.suggestions.plank={decision:'pending',weight:0,reps:45};
+  assert.equal(E.accept(s,'plank'),true);
+  const snapshot=()=>B.create(s,123);
+  const doc=snapshot(), byId=id=>doc.targets.find(t=>t.exerciseId===id);
+  assert.deepEqual(byId(bench.id),{exerciseId:bench.id,mode:'initial',weight:75.25,reps:11,unit:'reps'});
+  assert.equal(byId(incline.id).mode,'manual');
+  assert.equal(byId(incline.id).overriddenAt,s.targets[incline.id].overriddenAt);
+  assert(Number.isFinite(byId(incline.id).overriddenAt));
+  assert.deepEqual(byId('plank'),{exerciseId:'plank',mode:'accepted',weight:0,reps:45,unit:'seconds'});
+  const defaults=byId('pull-ups');
+  assert.equal(defaults.mode,'default');assert.equal(defaults.weight,0);
+  assert.equal(defaults.reps,s.targets['pull-ups'].reps);assert.equal('overriddenAt' in defaults,false);
+  // The previous build emitted this timestamp for explicit initial provenance.
+  s.targets[bench.id].overriddenAt=100;
+  assert.equal('overriddenAt' in snapshot().targets.find(t=>t.exerciseId===bench.id),false);
+  byId(bench.id).overriddenAt=100;
+  assert.equal('overriddenAt' in B.parse(JSON.stringify(doc)).targets.find(t=>t.exerciseId===bench.id),false);
+  assert.equal('overriddenAt' in B.merge(s,doc).state.targets[bench.id],false);
+  const {req,post,mail,hash}=appsScript();
+  req.snapshot=JSON.stringify(doc);req.digest=hash(req.snapshot);
+  assert.deepEqual(post(req),reply(req,'accepted'));
+  assert.equal('overriddenAt' in JSON.parse(mail[0].attachments[0].text).targets.find(t=>t.exerciseId===bench.id),false);
 });
 const v1=()=>({format:'forge-targets',version:1,createdAt:123,targets:[]});
 test('restore matches exercise IDs and leaves history, automatic targets, settings, and unknown fields alone',()=>{

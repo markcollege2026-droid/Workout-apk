@@ -112,34 +112,66 @@ final class EmailBackups {
                 new Object[]{event.id,event.kind,event.payload,event.email,event.url,System.currentTimeMillis(),event.digest});
         if(!identicalOrMissing(db,event.id,event))throw new IllegalStateException("Email snapshot insertion could not be verified.");
     }
+    // Reuse the same policy for newly observed errors and pre-upgrade rows which
+    // may already have a permanent error but still have needs_review=0.
+    private static final String STATUS_ONLY="needs_review=1 OR error IN ('uncertain','reserved','legacy_receipt','event_conflict','not_found')";
+    private static final String QUOTA="error IN ('quota','http_429')";
+    private static final String TRANSIENT="error IS NULL OR error IN ('connection_or_response_error','busy','http_408','http_425') OR error GLOB 'http_5[0-9][0-9]'";
+    private static final String POLICY="(CASE WHEN "+STATUS_ONLY+" THEN 1 WHEN needs_review=2 THEN 2 WHEN "+QUOTA+" THEN 3 WHEN "+TRANSIENT+" THEN 0 ELSE 2 END)";
+    private static final int STATUS_CHECK=1, PAUSED=2, DAILY_QUOTA=3;
+    private static final String RETRYABLE_PAUSE=" AND error IS NOT NULL AND error NOT IN ('invalid_snapshot','invalid_endpoint')";
+    private static final String SAME_ROUTE=" WHERE delivered_at IS NULL AND email=? AND url=?";
     static Event next(SQLiteDatabase db,Config config,long now){
-        try(Cursor r=db.rawQuery("SELECT id,kind,payload,email,url,digest,attempts,needs_review FROM "+TABLE+" WHERE delivered_at IS NULL AND not_before<=? AND email=? AND url=? AND (?='1' OR kind<>'session' OR (needs_review=1 AND check_requested=1)) AND (needs_review=0 OR check_requested=1) ORDER BY queued_at,id LIMIT 1",
-                new String[]{Long.toString(now),config.email,config.url,config.enabled?"1":"0"})){
+        try(Cursor r=db.rawQuery("SELECT id,kind,payload,email,url,digest,attempts,"+POLICY+" FROM "+TABLE+SAME_ROUTE+
+                " AND not_before<=? AND (?='1' OR kind<>'session' OR ("+POLICY+"=1 AND check_requested=1)) AND ("+POLICY+" IN (0,3) OR check_requested=1) ORDER BY queued_at,id LIMIT 1",
+                new String[]{config.email,config.url,Long.toString(now),config.enabled?"1":"0"})){
             if(!r.moveToFirst())return null;
-            return new Event(r.getString(0),r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),r.getInt(6),r.getInt(7)!=0,null);
+            return new Event(r.getString(0),r.getString(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5),r.getInt(6),r.getInt(7)==STATUS_CHECK,null);
         }
     }
     static void delivered(SQLiteDatabase db,Event event,long now){
         db.execSQL("UPDATE "+TABLE+" SET delivered_at=?,payload=NULL,error=NULL,needs_review=0,check_requested=0 WHERE id=? AND digest=? AND delivered_at IS NULL",new Object[]{now,event.id,event.digest});
     }
     static void retryLater(SQLiteDatabase db,Event event,String reason,long now){
-        boolean review=event.statusOnly||"uncertain".equals(reason)||"legacy_receipt".equals(reason)||"event_conflict".equals(reason)||"reserved".equals(reason);
-        long ceiling=Math.min(6*60*60*1000L,60_000L*(1L<<Math.min(Math.max(event.attempts,0),10)));
-        long delay=ThreadLocalRandom.current().nextLong(ceiling/2,ceiling+1);
-        db.execSQL("UPDATE "+TABLE+" SET attempts=CASE WHEN attempts<1000000 THEN attempts+1 ELSE attempts END,not_before=?,error=?,needs_review=?,check_requested=0 WHERE id=? AND digest=? AND delivered_at IS NULL",
-                new Object[]{now+delay,reason,review?1:0,event.id,event.digest});
+        // Evaluate the same predicates used for already-persisted failures.
+        int observed;
+        try(Cursor r=db.rawQuery("SELECT "+POLICY+" FROM (SELECT ? AS error,0 AS needs_review)",new String[]{reason})){
+            if(!r.moveToFirst())throw new IllegalStateException("Email retry policy unavailable");
+            observed=r.getInt(0);
+        }
+        int policy=event.statusOnly?STATUS_CHECK:observed;
+        long delay=0;
+        if(policy==0){
+            long ceiling=Math.min(6*60*60*1000L,60_000L*(1L<<Math.min(Math.max(event.attempts,0),10)));
+            delay=ThreadLocalRandom.current().nextLong(ceiling/2,ceiling+1);
+        }else if(policy==DAILY_QUOTA){
+            // MailApp daily quota and HTTP rate limits need slower retries.
+            delay="quota".equals(reason)?ThreadLocalRandom.current().nextLong(6*60*60*1000L,7*60*60*1000L):ThreadLocalRandom.current().nextLong(15*60*1000L,30*60*1000L);
+        }
+        String visibleReason=event.statusOnly&&observed!=STATUS_CHECK?null:reason;
+        db.execSQL("UPDATE "+TABLE+" SET attempts=CASE WHEN attempts<1000000 THEN attempts+1 ELSE attempts END,not_before=?,error=COALESCE(?,error),needs_review=?,check_requested=0 WHERE id=? AND digest IS ? AND delivered_at IS NULL",
+                new Object[]{now+delay,visibleReason,policy==STATUS_CHECK||policy==PAUSED?policy:0,event.id,event.digest});
     }
     static void retry(SQLiteDatabase db,Config c){
-        db.execSQL("UPDATE "+TABLE+" SET not_before=0 WHERE delivered_at IS NULL AND needs_review=0 AND email=? AND url=?",new Object[]{c.email,c.url});
+        db.execSQL("UPDATE "+TABLE+" SET not_before=0"+SAME_ROUTE+" AND "+POLICY+"=0",new Object[]{c.email,c.url});
+    }
+    static int retryPaused(SQLiteDatabase db,Config c){
+        if(!c.ready())return 0;
+        android.database.sqlite.SQLiteStatement update=db.compileStatement("UPDATE "+TABLE+" SET check_requested=1,not_before=0"+
+                SAME_ROUTE+" AND "+POLICY+"=2"+RETRYABLE_PAUSE+" AND (?='1' OR kind<>'session') AND check_requested=0");
+        try{
+            update.bindString(1,c.email);update.bindString(2,c.url);update.bindString(3,c.enabled?"1":"0");
+            return update.executeUpdateDelete();
+        }finally{update.close();}
     }
     static void checkRelay(SQLiteDatabase db,Config c){
-        db.execSQL("UPDATE "+TABLE+" SET check_requested=1,not_before=0 WHERE delivered_at IS NULL AND needs_review=1 AND email=? AND url=?",new Object[]{c.email,c.url});
+        db.execSQL("UPDATE "+TABLE+" SET check_requested=1,not_before=0"+SAME_ROUTE+" AND "+POLICY+"=1",new Object[]{c.email,c.url});
     }
     static JSONObject status(SQLiteDatabase db,Config c) throws Exception {
         JSONObject j=new JSONObject().put("enabled",c.enabled).put("email",c.email).put("url",c.url).put("hasToken",!c.token.isEmpty()).put("scheduleRefused",c.prefs.getBoolean("scheduleRefused",false));
-        try(Cursor r=db.rawQuery("SELECT count(*),sum(error IS NOT NULL),sum(email<>? OR url<>?),sum(?='0' AND kind='session'),sum(needs_review) FROM "+TABLE+" WHERE delivered_at IS NULL",
+        try(Cursor r=db.rawQuery("SELECT count(*),sum(error IS NOT NULL),sum(email<>? OR url<>?),sum(?='0' AND kind='session'),sum("+POLICY+"=1),sum("+POLICY+"=2) FROM "+TABLE+" WHERE delivered_at IS NULL",
                 new String[]{c.email,c.url,c.enabled?"1":"0"})){
-            if(r.moveToFirst())j.put("pending",r.getInt(0)).put("failed",r.getInt(1)).put("differentDestination",r.getInt(2)).put("disabledPending",r.getInt(3)).put("needsReview",r.getInt(4));
+            if(r.moveToFirst())j.put("pending",r.getInt(0)).put("failed",r.getInt(1)).put("differentDestination",r.getInt(2)).put("disabledPending",r.getInt(3)).put("needsReview",r.getInt(4)).put("paused",r.getInt(5));
         }
         try(Cursor r=db.rawQuery("SELECT max(CASE WHEN kind<>'test' THEN delivered_at END),max(CASE WHEN kind='test' THEN delivered_at END) FROM "+TABLE,null)){
             if(r.moveToFirst())j.put("lastSuccess",r.getLong(0)).put("lastTest",r.getLong(1));
@@ -148,8 +180,8 @@ final class EmailBackups {
             if(r.moveToFirst())j.put("lastError",r.getString(0));
         }
         org.json.JSONArray retained=new org.json.JSONArray();
-        try(Cursor r=db.rawQuery("SELECT id,kind,queued_at,error FROM "+TABLE+" WHERE delivered_at IS NULL AND needs_review=1 ORDER BY queued_at DESC LIMIT 10",null)){
-            while(r.moveToNext())retained.put(new JSONObject().put("id",r.getString(0)).put("kind",r.getString(1)).put("queuedAt",r.getLong(2)).put("status",r.getString(3)));
+        try(Cursor r=db.rawQuery("SELECT id,kind,queued_at,error,"+POLICY+" FROM "+TABLE+" WHERE delivered_at IS NULL AND "+POLICY+" IN (1,2) ORDER BY queued_at DESC LIMIT 10",null)){
+            while(r.moveToNext())retained.put(new JSONObject().put("id",r.getString(0)).put("kind",r.getString(1)).put("queuedAt",r.getLong(2)).put("status",r.getString(3)).put("statusOnly",r.getInt(4)==STATUS_CHECK));
         }
         return j.put("reviewItems",retained);
     }

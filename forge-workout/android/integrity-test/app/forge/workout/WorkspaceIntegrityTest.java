@@ -86,8 +86,10 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
             checkEmailQueue(activity,db,sql,fixture,large);
             checkInvalidBytes(db,db.getWritableDatabase());
             checkConcurrentAndReadOnly(activity,db,fixture);
-            checkUpgrade(activity,false);
+            checkUpgradeWithoutOutbox(activity,false);
+            checkUpgradeWithoutOutbox(activity,true);
             checkUpgrade(activity,true);
+            checkEmailErrorPolicy(activity);
             checkUnexpectedVersion(activity);
             checkCorruptFile(activity);
             java.util.List<Integer> jobs=new java.util.ArrayList<>();
@@ -225,6 +227,142 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
             try{helper.readWorkspace(readonly);throw new AssertionError("read-only database was offered for ordinary writes");}catch(IllegalStateException expected){ }
         }
         check(newer.equals(helper.row(1).getString("state")),"read-only load changed saved data");
+    }
+    private byte[] fixtureAsset(String name) throws Exception {
+        try(java.io.InputStream in=getContext().getAssets().open(name);java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream()){
+            byte[] buffer=new byte[4096];
+            for(int count;(count=in.read(buffer))!=-1;)bytes.write(buffer,0,count);
+            return bytes.toByteArray();
+        }
+    }
+    private boolean tableExists(SQLiteDatabase db,String name){
+        try(Cursor c=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",new String[]{name})){return c.moveToFirst();}
+    }
+    private void checkUpgradeWithoutOutbox(MainActivity activity,boolean blockIndex) throws Exception {
+        String name="base-v1-no-outbox-"+blockIndex+".sqlite";
+        byte[][] expected={fixtureAsset("base-current.json"),fixtureAsset("base-previous.json")};
+        activity.deleteDatabase(name);
+        try{
+            try(SQLiteDatabase original=activity.openOrCreateDatabase(name,0,null)){
+                original.execSQL("CREATE TABLE workspace (id INTEGER PRIMARY KEY,state TEXT NOT NULL,modified INTEGER NOT NULL)");
+                for(int i=0;i<expected.length;i++)original.execSQL("INSERT INTO workspace VALUES (?,CAST(? AS TEXT),?)",new Object[]{i+1,expected[i],100L+i});
+                original.execSQL("CREATE TABLE workspace_recovery (saved_at INTEGER NOT NULL,row_id INTEGER NOT NULL,state TEXT NOT NULL,modified INTEGER NOT NULL)");
+                original.execSQL("INSERT INTO workspace_recovery VALUES (301,2,CAST(? AS TEXT),99)",new Object[]{expected[1]});
+                original.execSQL("CREATE TABLE workspace_archive (operation TEXT NOT NULL,saved_at INTEGER NOT NULL,row_id INTEGER NOT NULL,state BLOB NOT NULL,modified INTEGER NOT NULL,UNIQUE(operation,row_id))");
+                original.execSQL("INSERT INTO workspace_archive VALUES ('fixture',302,1,?,98)",new Object[]{expected[0]});
+                if(blockIndex){
+                    // The outbox CREATE succeeds first, then index creation fails on the
+                    // name collision. SQLiteOpenHelper must roll back the partial upgrade.
+                    original.execSQL("CREATE TABLE email_backup_pending (sentinel TEXT)");
+                    original.execSQL("INSERT INTO email_backup_pending VALUES ('leave intact')");
+                }
+                original.setVersion(1);
+                check(!tableExists(original,EmailBackups.TABLE),"base fixture already contained an outbox");
+            }
+            try(MainActivity.WorkspaceDatabase helper=new MainActivity.WorkspaceDatabase(activity,name)){
+                if(blockIndex){
+                    try{helper.getWritableDatabase();throw new AssertionError("blocked index upgrade succeeded");}
+                    catch(SQLiteException expectedFailure){check(expectedFailure.getMessage().contains("email_backup_pending"),"upgrade failed before the injected index collision");}
+                }else{
+                    SQLiteDatabase migrated=helper.getWritableDatabase();
+                    check(migrated.getVersion()==2&&tableExists(migrated,EmailBackups.TABLE),"base migration did not create the outbox");
+                    try(Cursor c=migrated.rawQuery("PRAGMA table_info(email_backup_outbox)",null)){
+                        String[] names={"id","kind","payload","email","url","queued_at","attempts","not_before","error","delivered_at","digest","needs_review","check_requested"};
+                        String[] types={"TEXT","TEXT","TEXT","TEXT","TEXT","INTEGER","INTEGER","INTEGER","TEXT","INTEGER","TEXT","INTEGER","INTEGER"};
+                        for(int i=0;i<names.length;i++){
+                            boolean counter=i==6||i==7||i==11||i==12, required=i==0||i==1||i==3||i==4||i==5||counter;
+                            check(c.moveToNext()&&names[i].equals(c.getString(1))&&types[i].equals(c.getString(2))&&
+                                c.getInt(3)==(required?1:0)&&c.getInt(5)==(i==0?1:0)&&
+                                (counter?"0".equals(c.getString(4)):c.isNull(4)),"unexpected outbox column: "+names[i]);
+                        }
+                        check(!c.moveToNext(),"unexpected extra outbox column");
+                    }
+                    try(Cursor c=migrated.rawQuery("SELECT tbl_name,sql FROM sqlite_master WHERE type='index' AND name='email_backup_pending'",null)){
+                        check(c.moveToFirst()&&EmailBackups.TABLE.equals(c.getString(0))&&c.getString(1).contains("(not_before,queued_at) WHERE delivered_at IS NULL"),"pending index missing or incorrect");
+                    }
+                    try(Cursor c=migrated.rawQuery("SELECT count(*) FROM email_backup_outbox",null)){
+                        check(c.moveToFirst()&&c.getInt(0)==0,"migration inserted an unexpected event");
+                    }
+                }
+            }
+            try(SQLiteDatabase result=activity.openOrCreateDatabase(name,0,null)){
+                check(result.getVersion()==(blockIndex?1:2),"incorrect version after migration attempt");
+                if(blockIndex){
+                    check(!tableExists(result,EmailBackups.TABLE),"failed upgrade kept a partial outbox");
+                    try(Cursor c=result.rawQuery("SELECT sentinel FROM email_backup_pending",null)){
+                        check(c.moveToFirst()&&"leave intact".equals(c.getString(0)),"failed upgrade changed original schema data");
+                    }
+                }
+                try(Cursor c=result.rawQuery("SELECT id,CAST(state AS BLOB),modified FROM workspace ORDER BY id",null)){
+                    for(int i=0;i<expected.length;i++)check(c.moveToNext()&&c.getInt(0)==i+1&&Arrays.equals(expected[i],c.getBlob(1))&&c.getLong(2)==100+i,"workspace was modified, seeded, or rotated");
+                    check(!c.moveToNext(),"migration created an extra workspace row");
+                }
+                try(Cursor c=result.rawQuery("SELECT row_id,CAST(state AS BLOB),saved_at,modified FROM workspace_recovery",null)){
+                    check(c.moveToNext()&&c.getInt(0)==2&&Arrays.equals(expected[1],c.getBlob(1))&&c.getLong(2)==301&&c.getLong(3)==99&&!c.moveToNext(),"legacy archive changed");
+                }
+                try(Cursor c=result.rawQuery("SELECT row_id,state,saved_at,modified,operation FROM workspace_archive",null)){
+                    check(c.moveToNext()&&c.getInt(0)==1&&Arrays.equals(expected[0],c.getBlob(1))&&c.getLong(2)==302&&c.getLong(3)==98&&"fixture".equals(c.getString(4))&&!c.moveToNext(),"workspace archive changed");
+                }
+            }
+        }finally{activity.deleteDatabase(name);}
+    }
+    private void checkEmailErrorPolicy(MainActivity activity) throws Exception {
+        long now=100_000_000L, later=now+86_400_000L;
+        try(SQLiteDatabase queue=SQLiteDatabase.create(null)){
+            EmailBackups.createTable(queue);
+            String firstToken="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", fixedToken="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            String email="fixture@example.com", url="https://script.google.com/macros/s/fixture-only/exec";
+            org.json.JSONObject settings=new org.json.JSONObject().put("enabled",true).put("email",email).put("url",url).put("token",firstToken);
+            EmailBackups.configure(activity,settings.toString());
+            EmailBackups.Config config=new EmailBackups.Config(activity);
+            for(String reason:new String[]{"connection_or_response_error","busy","http_408","http_425","http_500","http_503","quota","http_429","unauthorized","bad_recipient","bad_request","invalid_snapshot","invalid_endpoint","receipt_capacity","receipt_unavailable","invalid_response","unexpected_redirect","http_400","http_401","http_403","http_404","uncertain","reserved","legacy_receipt","event_conflict"}){
+                queue.execSQL("DELETE FROM email_backup_outbox"); // Only an in-memory test fixture.
+                EmailBackups.Event event=EmailBackups.Event.create(config,"manual","","{}");
+                EmailBackups.enqueue(queue,event);
+                EmailBackups.retryLater(queue,event,reason,now);
+                org.json.JSONObject status=EmailBackups.status(queue,config);
+                boolean quota="quota".equals(reason)||"http_429".equals(reason), review=Arrays.asList("uncertain","reserved","legacy_receipt","event_conflict").contains(reason);
+                boolean temporary=Arrays.asList("connection_or_response_error","busy","http_408","http_425","http_500","http_503").contains(reason);
+                boolean paused=!quota&&!review&&!temporary;
+                check(status.getInt("paused")== (paused?1:0)&&status.getInt("needsReview")== (review?1:0)&&reason.equals(status.getString("lastError")),"wrong classification: "+reason);
+                check(EmailBackups.next(queue,config,now)==null,"failure retried immediately: "+reason);
+                if(quota)check(EmailBackups.next(queue,config,now+5*60_000L)==null,"quota delay too short: "+reason);
+                check((EmailBackups.next(queue,config,later)!=null)==(quota||temporary),"wrong automatic retry policy: "+reason);
+                EmailBackups.retry(queue,config);
+                check((EmailBackups.next(queue,config,now)!=null)==temporary,"generic retry bypassed policy: "+reason);
+                int request=EmailBackups.retryPaused(queue,config);
+                check(request==((paused&&!"invalid_snapshot".equals(reason)&&!"invalid_endpoint".equals(reason))?1:0),"wrong manual paused policy: "+reason);
+                EmailBackups.checkRelay(queue,config);
+                EmailBackups.Event eligible=EmailBackups.next(queue,config,now);
+                if(review||request==1||temporary)check(eligible!=null&&eligible.statusOnly==review&&event.payload.equals(eligible.payload),"wrong retry mode or changed payload: "+reason);
+                else check(eligible==null,"unexpected retry: "+reason);
+                if("receipt_capacity".equals(reason)){
+                    EmailBackups.retryLater(queue,eligible,reason,now);
+                    check(EmailBackups.next(queue,config,later)==null,"capacity failure after explicit retry did not pause again");
+                }
+                if(review){
+                    EmailBackups.retryLater(queue,eligible,"http_503",now);
+                    check(reason.equals(EmailBackups.status(queue,config).getString("lastError"))&&EmailBackups.next(queue,config,later)==null,"failed status check did not preserve reconciliation: "+reason);
+                }
+            }
+            queue.execSQL("DELETE FROM email_backup_outbox");
+            EmailBackups.Event event=EmailBackups.Event.create(config,"manual","","{}");EmailBackups.enqueue(queue,event);
+            // Simulate existing v2 data written before the explicit pause policy.
+            queue.execSQL("UPDATE email_backup_outbox SET error='unauthorized',needs_review=0");
+            check(EmailBackups.next(queue,config,later)==null,"old permanent error could still retry automatically");
+            EmailBackups.configure(activity,settings.put("email","other@example.com").put("token",fixedToken).toString());
+            EmailBackups.Config other=new EmailBackups.Config(activity);
+            check(EmailBackups.retryPaused(queue,other)==0&&EmailBackups.next(queue,other,later)==null,"old event was rerouted");
+            EmailBackups.configure(activity,settings.put("email",email).put("url","https://script.google.com/macros/s/fixture-other/exec").toString());
+            other=new EmailBackups.Config(activity);
+            check(EmailBackups.retryPaused(queue,other)==0&&EmailBackups.next(queue,other,later)==null,"old event was sent to another deployment");
+            EmailBackups.configure(activity,settings.put("url",url).toString());
+            EmailBackups.Config fixed=new EmailBackups.Config(activity);
+            check(EmailBackups.retryPaused(queue,fixed)==1,"corrected token did not allow explicit retry");
+            EmailBackups.Event retried=EmailBackups.next(queue,fixed,now);
+            check(retried!=null&&!retried.statusOnly&&event.id.equals(retried.id)&&event.digest.equals(retried.digest)&&email.equals(retried.email)&&url.equals(retried.url)&&fixedToken.equals(fixed.token),"retry changed event identity or route");
+            checkTransport(retried,fixed.token);
+        }finally{EmailBackups.prefs(activity).edit().clear().commit();}
     }
     private void checkUpgrade(MainActivity activity,boolean withOutbox) throws Exception {
         String name="forge-upgrade-fixture-"+withOutbox+".sqlite";

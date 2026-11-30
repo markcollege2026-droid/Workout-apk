@@ -142,7 +142,7 @@ function projectBackup_(b){
     ids.add(t.exerciseId);
     const r={exerciseId:t.exerciseId,weight:t.weight,reps:t.reps};
     if(b.version===1)r.manual=true;else{r.mode=mode;r.unit=t.unit;}
-    if(t.overriddenAt!==undefined)r.overriddenAt=t.overriddenAt;
+    if(mode!=='initial'&&t.overriddenAt!==undefined)r.overriddenAt=t.overriddenAt;
     return r;
   });
   return clean;

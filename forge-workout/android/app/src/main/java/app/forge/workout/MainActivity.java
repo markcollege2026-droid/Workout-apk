@@ -403,6 +403,14 @@ public class MainActivity extends Activity {
                 EmailBackupJob.schedule(MainActivity.this,true);return "ok";
             }catch(Exception e){return "Could not schedule a retry.";}
         }
+        @JavascriptInterface public String retryPausedEmailBackups(){
+            try{
+                EmailBackups.Config config=new EmailBackups.Config(MainActivity.this);
+                if(!config.ready())return "Save the recipient, Apps Script URL and token first.";
+                if(EmailBackups.retryPaused(db.getWritableDatabase(),config)==0)return "No paused backups can be retried for this recipient and deployment.";
+                EmailBackupJob.schedule(MainActivity.this,true);return "ok";
+            }catch(Exception e){return "Could not schedule the paused backups.";}
+        }
         @JavascriptInterface public String checkEmailBackups(){
             try{
                 EmailBackups.Config config=new EmailBackups.Config(MainActivity.this);

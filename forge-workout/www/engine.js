@@ -175,7 +175,7 @@ function recomputeSuggestions(s,now=Date.now()){
 }
 function outstandingSuggestions(s){return Object.values(s.suggestions||{}).filter(outstanding);}
 function findSuggestion(s,id){return s.suggestions?.[id]||null;}
-// Explicit user-entered target. Validates absolute limits and keeps the entered values.
+// Confirmed starting load or explicit target edit. Validate absolute limits.
 function setTarget(s,e,weight,reps,provenance='manual'){
   const w=Number(weight),r=Number(reps);
   const unit=e.type==='timed'?'seconds':'reps';
@@ -183,7 +183,8 @@ function setTarget(s,e,weight,reps,provenance='manual'){
   if(w<LIMITS.weight.min||w>LIMITS.weight.max)return {error:'Weights must be between '+LIMITS.weight.min+' and '+LIMITS.weight.max+' kg.'};
   if(reps===''||reps===null||!Number.isFinite(r)||!Number.isInteger(r))return {error:'Enter a whole number of '+unit+'.'};
   if(r<LIMITS.reps.min||r>LIMITS.reps.max)return {error:'Target '+unit+' must be between '+LIMITS.reps.min+' and '+LIMITS.reps.max+'.'};
-  const stored={weight:rounded(w),reps:r,manual:true,overriddenAt:Date.now(),provenance:provenance==='initial'?'initial':'manual'};
+  const stored={weight:rounded(w),reps:r,manual:true,provenance:provenance==='initial'?'initial':'manual'};
+  if(stored.provenance==='manual')stored.overriddenAt=Date.now();
   s.targets[e.id]=stored;
   // An explicit choice settles an OUTSTANDING proposal as rejected: the decision is
   // persisted instead of merely deleting the card, so recalculation cannot re-ask it. The
@@ -200,9 +201,9 @@ function setTarget(s,e,weight,reps,provenance='manual'){
     record.decidedAt=at;record.rejectedAt=at;
     delete record.deferredAt;
     record.targetSnapshot={weight:stored.weight,reps:stored.reps};
-    record.decisionNote='manual target kept';
+    record.decisionNote=stored.provenance==='initial'?'initial target kept':'manual target kept';
     settled=true;
-  }else if(record&&record.decision==='accepted'){
+  }else if(record&&record.decision==='accepted'&&stored.provenance==='manual'){
     record.manualOverrideAt=Date.now();
   }
   return {ok:true,target:{...stored},outsideRange:r<e.min||r>e.max,loadable:loadable(s,e).some(v=>Math.abs(v-stored.weight)<.001),settled};

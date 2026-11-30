@@ -14,9 +14,20 @@ fi
 REPO_ROOT=$(git rev-parse --show-toplevel)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK"/{classes,dex}
+mkdir -p "$WORK"/{classes,dex,assets}
+node - "$WORK/assets" <<'NODE'
+const fs=require('node:fs'), assert=require('node:assert/strict');
+const {createState}=require('./www/seed');
+const E=require('./www/engine');
+for(const [file,rest,note] of [['current',117,'Current · 🏋'],['previous',98,'Previous · é']]){
+  const workspace=createState();
+  workspace.version=1;workspace.settings.rest=rest;workspace.exercises[0].note=note;
+  assert.equal(E.validate(workspace),true);
+  fs.writeFileSync(`${process.argv[2]}/base-${file}.json`,JSON.stringify(workspace,null,1)+'\n');
+}
+NODE
 "$BT/aapt2" link --manifest android/integrity-test/AndroidManifest.xml -I "$PLATFORM" \
-  --min-sdk-version 26 --target-sdk-version 35 -o "$WORK/unsigned.apk"
+  --min-sdk-version 26 --target-sdk-version 35 -A "$WORK/assets" -o "$WORK/unsigned.apk"
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -source 8 -target 8 -classpath "$PLATFORM:build/apk/classes" \
   -d "$WORK/classes" android/integrity-test/app/forge/workout/*.java
 fixture_classes=()
@@ -68,6 +79,7 @@ if ! grep -Fq FORGE_INTEGRITY_PASS "$WORK/test.log" || grep -Fq FORGE_INTEGRITY_
   echo "::error::Android SQLite fixture failed ${detail//%/%25}"
   exit 1
 fi
+echo "::notice::$(grep -m1 FORGE_INTEGRITY_PASS "$WORK/test.log" | tr -d '\r')"
 
 for point in before after; do
   adb shell am instrument -w -e stage "kill-$point" app.forge.workout.integritytest/app.forge.workout.WorkspaceIntegrityTest > "$WORK/kill.log" || true

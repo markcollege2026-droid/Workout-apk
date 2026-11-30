@@ -118,7 +118,8 @@ public final class EmailBackupJob extends JobService {
             try(InputStream in=c.getInputStream();ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
                 byte[] buf=new byte[1024];
                 for(int n;(n=in.read(buf))!=-1;){if(bytes.size()+n>8192)return new Reply(code,null,null);bytes.write(buf,0,n);}
-                return new Reply(code,null,StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toByteArray())).toString());
+                try{return new Reply(code,null,StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toByteArray())).toString());}
+                catch(java.nio.charset.CharacterCodingException e){return new Reply(code,null,null);}
             }
         }finally{c.disconnect();}
     }
@@ -126,7 +127,7 @@ public final class EmailBackupJob extends JobService {
     static String deliver(EmailBackups.Event event,String token,Transport transport){
         try{
             if(!event.url.matches(EmailBackups.ENDPOINT))return "invalid_endpoint";
-            if(event.digest==null||(!event.statusOnly&&!event.digest.equals(EmailBackups.digest(event.payload))))return "invalid_snapshot";
+            if(event.digest==null||(!event.statusOnly&&(event.payload==null||!event.digest.equals(EmailBackups.digest(event.payload)))))return "invalid_snapshot";
             JSONObject body=new JSONObject().put("protocol",2).put("action",event.statusOnly?"status":"deliver")
                 .put("id",event.id).put("kind",event.kind).put("recipient",event.email).put("digest",event.digest).put("token",token);
             if(!event.statusOnly)body.put("snapshot",event.payload);

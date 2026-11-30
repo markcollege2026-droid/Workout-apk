@@ -363,7 +363,8 @@ var __objRest = (source, exclude) => {
     if (w < LIMITS.weight.min || w > LIMITS.weight.max) return { error: "Weights must be between " + LIMITS.weight.min + " and " + LIMITS.weight.max + " kg." };
     if (reps === "" || reps === null || !Number.isFinite(r) || !Number.isInteger(r)) return { error: "Enter a whole number of " + unit + "." };
     if (r < LIMITS.reps.min || r > LIMITS.reps.max) return { error: "Target " + unit + " must be between " + LIMITS.reps.min + " and " + LIMITS.reps.max + "." };
-    const stored = { weight: rounded(w), reps: r, manual: true, overriddenAt: Date.now(), provenance: provenance === "initial" ? "initial" : "manual" };
+    const stored = { weight: rounded(w), reps: r, manual: true, provenance: provenance === "initial" ? "initial" : "manual" };
+    if (stored.provenance === "manual") stored.overriddenAt = Date.now();
     s.targets[e.id] = stored;
     const record = (_a = s.suggestions) == null ? void 0 : _a[e.id];
     let settled = false;
@@ -375,9 +376,9 @@ var __objRest = (source, exclude) => {
       record.rejectedAt = at;
       delete record.deferredAt;
       record.targetSnapshot = { weight: stored.weight, reps: stored.reps };
-      record.decisionNote = "manual target kept";
+      record.decisionNote = stored.provenance === "initial" ? "initial target kept" : "manual target kept";
       settled = true;
-    } else if (record && record.decision === "accepted") {
+    } else if (record && record.decision === "accepted" && stored.provenance === "manual") {
       record.manualOverrideAt = Date.now();
     }
     return { ok: true, target: __spreadValues({}, stored), outsideRange: r < e.min || r > e.max, loadable: loadable(s, e).some((v) => Math.abs(v - stored.weight) < 1e-3), settled };
@@ -1070,7 +1071,7 @@ var __objRest = (source, exclude) => {
       } else if (!Number.isFinite(t.weight) || t.weight < 0 || t.weight > 1e3 || mode === "incomplete-manual") bad();
       const row = { exerciseId: t.exerciseId, mode, weight: t.weight, reps: t.reps };
       if (!v1) row.unit = t.unit;
-      if (t.overriddenAt !== void 0) row.overriddenAt = t.overriddenAt;
+      if (mode !== "initial" && t.overriddenAt !== void 0) row.overriddenAt = t.overriddenAt;
       return row;
     });
     const clean = { format, version: doc.version, createdAt: doc.createdAt };
@@ -1091,7 +1092,7 @@ var __objRest = (source, exclude) => {
   function create(state, createdAt = Date.now()) {
     const targets = state.exercises.map((e) => {
       const t = state.targets[e.id], row = { exerciseId: e.id, mode: classify(state, e, t), weight: t.weight, reps: t.reps, unit: unit(e) };
-      if (t.overriddenAt != null) row.overriddenAt = t.overriddenAt;
+      if (row.mode !== "initial" && t.overriddenAt != null) row.overriddenAt = t.overriddenAt;
       return row;
     });
     targets.sort((a, b) => a.exerciseId < b.exerciseId ? -1 : a.exerciseId > b.exerciseId ? 1 : 0);
@@ -1671,12 +1672,12 @@ var __objRest = (source, exclude) => {
       return;
     }
     const time = (value) => value ? h(new Date(value).toLocaleString()) : "Never";
-    const retained = Array.isArray(s.reviewItems) ? s.reviewItems.map((r) => "<li>".concat(time(r.queuedAt), " · ").concat(h(r.kind), " · ").concat(h(r.status), "<br><small>").concat(h(r.id), "</small></li>")).join("") : "";
+    const retained = Array.isArray(s.reviewItems) ? s.reviewItems.map((r) => "<li>".concat(time(r.queuedAt), " · ").concat(h(r.kind), " · ").concat(r.statusOnly ? "status only" : "paused", " · ").concat(h(r.status), "<br><small>").concat(h(r.id), "</small></li>")).join("") : "";
     A.dialog(
       "email-backups",
       "Email backups",
-      '<p class="intro">After a workout is saved, Forge can email a target-only snapshot through your own Google Apps Script. Workout history is not sent.</p><div class="form-grid"><label class="check-label span-two"><input id="email-enabled" type="checkbox" '.concat(s.enabled ? "checked" : "", '>Enable automatic email after workout commits</label><label class="span-two"><span class="field-label">Recipient email</span><input id="email-recipient" type="email" maxlength="254" value="').concat(h(s.email), '"></label><label class="span-two"><span class="field-label">Apps Script web-app URL (ends in /exec)</span><input id="email-url" type="url" value="').concat(h(s.url), '"></label><label class="span-two"><span class="field-label">Shared token</span><input id="email-token" type="password" maxlength="160" autocomplete="off" placeholder="').concat(s.hasToken ? "Saved · leave blank to keep" : "32+ random characters", '"></label><label class="check-label span-two"><input type="checkbox" id="email-clear-token">Clear the token (disable automatic backups first)</label></div><p class="form-hint">Save the settings before testing or sending. A queued item stays on this device until the script confirms receipt.</p><div class="notice info">Pending: ').concat(s.pending || 0, " · Failed attempts: ").concat(s.failed || 0, "<br>Last backup accepted by MailApp: ").concat(time(s.lastSuccess), "<br>Last test accepted by MailApp: ").concat(time(s.lastTest)).concat(s.needsReview ? "<br>Manual reconciliation required: " + s.needsReview + " retained backup(s). Use Check relay status; Forge will not resend them." : "").concat(s.scheduleRefused ? "<br>Android refused scheduling. Your queue is retained; retry or open Forge again." : "").concat(s.lastError ? "<br>Last error: " + h(s.lastError) : "").concat(s.disabledPending ? "<br>Some queued workout backups are paused while automatic backups are disabled." : "").concat(s.differentDestination ? "<br>Backups for a previous URL or recipient are paused, not deleted." : "", "</div>").concat(retained ? "<p>Recently retained for reconciliation:</p><ul>".concat(retained, "</ul>") : ""),
-      '<button class="btn ghost" data-action="email-refresh">Refresh status</button><button class="btn ghost" data-action="email-retry">Retry</button><button class="btn ghost" data-action="email-check">Check relay status</button><button class="btn ghost" data-action="email-test">Test Email</button><button class="btn ghost" data-action="email-send">Send Backup Now</button><button class="btn primary" data-action="email-save">Save settings</button>'
+      '<p class="intro">After a workout is saved, Forge can email a target-only snapshot through your own Google Apps Script. Workout history is not sent.</p><div class="form-grid"><label class="check-label span-two"><input id="email-enabled" type="checkbox" '.concat(s.enabled ? "checked" : "", '>Enable automatic email after workout commits</label><label class="span-two"><span class="field-label">Recipient email</span><input id="email-recipient" type="email" maxlength="254" value="').concat(h(s.email), '"></label><label class="span-two"><span class="field-label">Apps Script web-app URL (ends in /exec)</span><input id="email-url" type="url" value="').concat(h(s.url), '"></label><label class="span-two"><span class="field-label">Shared token</span><input id="email-token" type="password" maxlength="160" autocomplete="off" placeholder="').concat(s.hasToken ? "Saved · leave blank to keep" : "32+ random characters", '"></label><label class="check-label span-two"><input type="checkbox" id="email-clear-token">Clear the token (disable automatic backups first)</label></div><p class="form-hint">Save the settings before testing or sending. A queued item stays on this device until the script confirms receipt.</p><div class="notice info">Pending: ').concat(s.pending || 0, " · Failed attempts: ").concat(s.failed || 0, "<br>Last backup accepted by MailApp: ").concat(time(s.lastSuccess), "<br>Last test accepted by MailApp: ").concat(time(s.lastTest)).concat(s.paused ? "<br>Paused after a configuration or protocol error: " + s.paused + ". Correct the issue and save, then use Retry paused backups for the same route." : "").concat(s.needsReview ? "<br>Manual reconciliation required: " + s.needsReview + " retained backup(s). Use Check relay status; Forge will not resend them." : "").concat(s.scheduleRefused ? "<br>Android refused scheduling. Your queue is retained; retry or open Forge again." : "").concat(s.lastError ? "<br>Last error: " + h(s.lastError) : "").concat(s.disabledPending ? "<br>Some queued workout backups are paused while automatic backups are disabled." : "").concat(s.differentDestination ? "<br>Backups for a previous URL or recipient are paused, not deleted." : "", "</div>").concat(retained ? "<p>Recently paused or retained for reconciliation:</p><ul>".concat(retained, "</ul>") : ""),
+      '<button class="btn ghost" data-action="email-refresh">Refresh status</button><button class="btn ghost" data-action="email-retry">Retry temporary failures</button>'.concat(s.paused ? '<button class="btn ghost" data-action="email-retry-paused">Retry paused backups</button>' : "", '<button class="btn ghost" data-action="email-check">Check relay status</button><button class="btn ghost" data-action="email-test">Test Email</button><button class="btn ghost" data-action="email-send">Send Backup Now</button><button class="btn primary" data-action="email-save">Save settings</button>')
     );
   };
   A.openArchives = () => {
@@ -2057,6 +2058,11 @@ var __objRest = (source, exclude) => {
       emailResult(root.Native.checkEmailBackups());
       A.openEmailBackups();
       A.toast("Relay status check requested. No uncertain backup will be resent.");
+    },
+    "email-retry-paused": () => {
+      emailResult(root.Native.retryPausedEmailBackups());
+      A.openEmailBackups();
+      A.toast("Retry requested for paused backups on this route.");
     },
     "email-retry": () => {
       emailResult(root.Native.retryEmailBackups());

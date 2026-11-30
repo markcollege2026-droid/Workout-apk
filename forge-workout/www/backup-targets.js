@@ -47,7 +47,7 @@ function decode(doc){
     else if(!Number.isFinite(t.weight)||t.weight<0||t.weight>1000||mode==='incomplete-manual')bad();
     const row={exerciseId:t.exerciseId,mode,weight:t.weight,reps:t.reps};
     if(!v1)row.unit=t.unit;
-    if(t.overriddenAt!==undefined)row.overriddenAt=t.overriddenAt;
+    if(mode!=='initial'&&t.overriddenAt!==undefined)row.overriddenAt=t.overriddenAt;
     return row;
   });
   const clean={format,version:doc.version,createdAt:doc.createdAt};
@@ -67,7 +67,7 @@ function classify(state,e,t=state.targets[e.id]){
 function create(state,createdAt=Date.now()){
   const targets=state.exercises.map(e=>{
     const t=state.targets[e.id], row={exerciseId:e.id,mode:classify(state,e,t),weight:t.weight,reps:t.reps,unit:unit(e)};
-    if(t.overriddenAt!=null)row.overriddenAt=t.overriddenAt;
+    if(row.mode!=='initial'&&t.overriddenAt!=null)row.overriddenAt=t.overriddenAt;
     return row;
   });
   targets.sort((a,b)=>a.exerciseId<b.exerciseId?-1:a.exerciseId>b.exerciseId?1:0);

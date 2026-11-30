@@ -141,6 +141,8 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             OUT=$(tail -c 1200 tests/ui-out.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error::UI smoke checks failed (rc=$rc). Output tail:%0A${OUT}"
+          else
+            echo "::notice::$(grep -m1 -E '^[0-9]+ UI checks passed\.$' tests/ui-out.txt)"
           fi
           exit "$rc"
 

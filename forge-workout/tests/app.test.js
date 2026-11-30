@@ -710,6 +710,7 @@ test('manual starting inputs and conservative autofills preserve separate proven
     A.actions['save-starts']();
     assert.equal(A.s().targets['bench-press'].provenance,'manual');
     assert.equal(A.s().targets['incline-bench'].provenance,'initial');
+    assert.equal('overriddenAt' in A.s().targets['incline-bench'],false);
     assert.equal(A.s().targets['incline-bench'].manual,true,'normal progression behavior is unchanged');
   }finally{shut(app);}
 });
