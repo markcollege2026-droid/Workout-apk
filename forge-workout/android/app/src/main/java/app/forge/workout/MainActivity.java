@@ -195,8 +195,10 @@ public class MainActivity extends Activity {
         private boolean evidence(SQLiteDatabase sql){
             return hasRows(sql,"workspace_recovery")||hasRows(sql,"workspace_archive");
         }
-        synchronized JSONObject readWorkspace() throws Exception {
-            SQLiteDatabase sql=getReadableDatabase();sql.beginTransactionNonExclusive();
+        synchronized JSONObject readWorkspace() throws Exception {return readWorkspace(getReadableDatabase());}
+        JSONObject readWorkspace(SQLiteDatabase sql) throws Exception {
+            if(sql.isReadOnly())throw new IllegalStateException("Workspace storage is read-only");
+            sql.beginTransactionNonExclusive();
             try{
                 requireWorkspaceSchema(sql);requireKnownRows(sql);
                 Raw current=raw(sql,"workspace","id",1);

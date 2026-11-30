@@ -133,8 +133,11 @@ public final class EmailBackupJob extends JobService {
             Reply first=transport.call(new URL(event.url),"POST",body.toString().getBytes(StandardCharsets.UTF_8));
             if(first.code!=302&&first.code!=303)return first.code>=300&&first.code<400?"unexpected_redirect":"http_"+first.code;
             if(first.location==null||first.location.length()>8192)return "unexpected_redirect";
-            URL redirect=new URL(first.location); // absolute, single, allowlisted response URL only
-            if(!allowedResponse(redirect))return "unexpected_redirect";
+            URL redirect;
+            try{redirect=new java.net.URI(first.location).toURL();}catch(Exception e){return "unexpected_redirect";}
+            // Reject even an allowed origin if the relay tried to include the token in Location.
+            String query=new java.net.URI(first.location).getQuery();
+            if(!allowedResponse(redirect)||(query!=null&&query.contains(token)))return "unexpected_redirect";
             Reply response=transport.call(redirect,"GET",null);
             if(response.code!=200)return response.code>=300&&response.code<400?"unexpected_redirect":"http_"+response.code;
             return response.text==null?"invalid_response":acknowledgement(event,response.text);

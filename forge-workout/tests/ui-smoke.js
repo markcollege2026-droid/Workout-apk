@@ -114,7 +114,8 @@ const path=require('node:path');
   await filePage.close();
 
   // Manual target overrides, the timed-exercise hold timer and workspace recovery.
-  const featurePage=await browser.newPage({viewport:{width:390,height:844}});
+  const featureContext=await browser.newContext({viewport:{width:390,height:844}});
+  const featurePage=await featureContext.newPage();
   featurePage.on('pageerror',e=>errors.push(e.message));
   featurePage.on('console',m=>{if(m.type()==='error')errors.push(m.text());});
   await featurePage.goto(process.env.FORGE_URL||'http://localhost:3000');
@@ -273,7 +274,7 @@ const path=require('node:path');
   await expect(featurePage.locator('#toast')).toContainText('Saved 1 target');
   expect(await featurePage.evaluate(()=>ForgeApp.s().targets['bench-press'].weight)).toBe(74.625);
   check('Target restore preview rejects another tab and quota failure, then restores exact values');
-  await featurePage.close();
+  await featureContext.close();
   const corruptPage=await browser.newPage({viewport:{width:390,height:844}});
   corruptPage.on('pageerror',e=>errors.push(e.message));
   corruptPage.on('console',m=>{if(m.type()==='error')errors.push(m.text());});

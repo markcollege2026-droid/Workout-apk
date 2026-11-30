@@ -85,6 +85,7 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
             check(sql.getVersion()==2,"restore must not change SQLite schema version");
             checkEmailQueue(activity,db,sql,fixture,large);
             checkInvalidBytes(db,db.getWritableDatabase());
+            checkConcurrentAndReadOnly(activity,db,fixture);
             checkUpgrade(activity,false);
             checkUpgrade(activity,true);
             checkUnexpectedVersion(activity);
@@ -182,7 +183,8 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
         check(result==null&&calls[0]==2,"matching typed acknowledgement rejected");
         for(String redirect:new String[]{"https://elsewhere.invalid/macros/echo","http://script.googleusercontent.com/macros/echo",
                 "https://user@script.googleusercontent.com/macros/echo","https://script.googleusercontent.com:443/macros/echo",
-                "https://script.googleusercontent.com/macros/other","https://script.googleusercontent.com/macros/echo#fragment"}){
+                "https://script.googleusercontent.com/macros/other","https://script.googleusercontent.com/macros/echo#fragment",
+                "https://script.googleusercontent.com/macros/echo?secret="+token,"https://script.googleusercontent.com/macros/echo?bad=a b"}){
             calls[0]=0;
             check("unexpected_redirect".equals(EmailBackupJob.deliver(event,token,(url,method,body)->{calls[0]++;return new EmailBackupJob.Reply(303,redirect,null);}))&&calls[0]==1,"forbidden URL reached transport");
         }
@@ -209,6 +211,20 @@ public final class WorkspaceIntegrityTest extends Instrumentation {
         long rowid;
         try(Cursor c=sql.rawQuery("SELECT max(rowid) FROM workspace_archive WHERE row_id=1",null)){c.moveToFirst();rowid=c.getLong(0);}
         check(Arrays.equals(db.archiveBytes("workspace_archive:"+rowid),original),"invalid UTF-8 was not archived byte-for-byte");
+    }
+    private void checkConcurrentAndReadOnly(MainActivity activity,MainActivity.WorkspaceDatabase helper,String name) throws Exception {
+        org.json.JSONObject preview=helper.readWorkspace();
+        String former=preview.getString("state"), newer="{\"version\":2,\"otherWriter\":true}";
+        try(MainActivity.WorkspaceDatabase second=new MainActivity.WorkspaceDatabase(activity,name)){
+            second.persist(newer,former,null,false);
+            try{helper.persist(former,former,null,true,null,preview.getString("revision"));throw new AssertionError("stale restore from another connection accepted");}
+            catch(IllegalStateException expected){ }
+        }
+        check(newer.equals(helper.row(1).getString("state")),"stale restore replaced the other connection's write");
+        try(SQLiteDatabase readonly=SQLiteDatabase.openDatabase(activity.getDatabasePath(name).getPath(),null,SQLiteDatabase.OPEN_READONLY)){
+            try{helper.readWorkspace(readonly);throw new AssertionError("read-only database was offered for ordinary writes");}catch(IllegalStateException expected){ }
+        }
+        check(newer.equals(helper.row(1).getString("state")),"read-only load changed saved data");
     }
     private void checkUpgrade(MainActivity activity,boolean withOutbox) throws Exception {
         String name="forge-upgrade-fixture-"+withOutbox+".sqlite";
